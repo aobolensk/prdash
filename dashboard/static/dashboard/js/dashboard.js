@@ -69,12 +69,20 @@ document.addEventListener('click', function(event) {
     markPrCardRead(event.target.closest('.pr-card'));
 });
 
+function markPrLinkRead(event) {
+    const link = event.target.closest('.pr-card a');
+    if (link) {
+        markPrCardRead(link.closest('.pr-card'));
+    }
+}
+
 // Middle-clicking a link fires auxclick instead of click.
 document.addEventListener('auxclick', function(event) {
-    if (event.button === 1 && event.target.closest('.pr-card a')) {
-        markPrCardRead(event.target.closest('.pr-card'));
-    }
+    if (event.button === 1) markPrLinkRead(event);
 });
+
+// The browser context menu also opens links without firing click.
+document.addEventListener('contextmenu', markPrLinkRead);
 
 // ---- Instant client-side fuzzy search over PRs on the current page ----
 // Fields highlighted (and, per-field, where a matched window is drawn).
