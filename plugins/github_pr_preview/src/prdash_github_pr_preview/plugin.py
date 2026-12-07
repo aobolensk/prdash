@@ -118,7 +118,7 @@ class GitHubPRPreviewPlugin:
                     old_line, new_line = int(match.group(1)), int(match.group(2))
                 lines.append({'kind': 'hunk', 'text': source_line})
                 continue
-            if source_line.startswith('+') and not source_line.startswith('+++'):
+            if new_line is not None and source_line.startswith('+'):
                 lines.append({
                     'kind': 'addition',
                     'old_number': '',
@@ -127,9 +127,9 @@ class GitHubPRPreviewPlugin:
                     'line_number': new_line,
                     'side': 'RIGHT',
                 })
-                new_line = new_line + 1 if new_line is not None else None
+                new_line += 1
                 continue
-            if source_line.startswith('-') and not source_line.startswith('---'):
+            if old_line is not None and source_line.startswith('-'):
                 lines.append({
                     'kind': 'removal',
                     'old_number': old_line,
@@ -138,7 +138,7 @@ class GitHubPRPreviewPlugin:
                     'line_number': old_line,
                     'side': 'LEFT',
                 })
-                old_line = old_line + 1 if old_line is not None else None
+                old_line += 1
                 continue
             if source_line.startswith(' '):
                 lines.append({

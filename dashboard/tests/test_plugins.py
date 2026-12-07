@@ -836,16 +836,16 @@ class ReferencePluginIntegrationTests(TestCase):
         files_response.json.return_value = [{
             'filename': 'dashboard/views.py',
             'status': 'modified',
-            'additions': 1,
-            'deletions': 1,
-            'patch': '@@ -10,2 +10,2 @@\n unchanged\n-old\n+new',
+            'additions': 2,
+            'deletions': 2,
+            'patch': '@@ -10,3 +10,3 @@\n unchanged\n---count;\n-old\n+++count;\n+new',
         }]
         comments_response = MagicMock(status_code=200)
         comments_response.json.return_value = [
             {
                 'id': 42,
                 'path': 'dashboard/views.py',
-                'line': 11,
+                'line': 12,
                 'side': 'RIGHT',
                 'body': 'Existing inline comment.',
                 'created_at': '2026-01-01T12:00:00Z',
@@ -859,7 +859,7 @@ class ReferencePluginIntegrationTests(TestCase):
                 'id': 43,
                 'in_reply_to_id': 42,
                 'path': 'dashboard/views.py',
-                'line': 11,
+                'line': 12,
                 'side': 'RIGHT',
                 'body': 'Existing reply.',
                 'created_at': '2026-01-01T12:30:00Z',
@@ -887,13 +887,13 @@ class ReferencePluginIntegrationTests(TestCase):
 
         file_data = response.context['files'][0]
         self.assertEqual(file_data['filename'], 'dashboard/views.py')
-        self.assertEqual(file_data['lines'][3]['line_number'], 11)
-        self.assertEqual(file_data['lines'][3]['side'], 'RIGHT')
-        self.assertEqual(file_data['lines'][3]['comments'][0]['body'], 'Existing inline comment.')
         self.assertEqual(
-            file_data['lines'][3]['comments'][0]['replies'][0]['body'],
-            'Existing reply.',
+            [(line['text'], line.get('line_number'), line.get('side')) for line in file_data['lines'][2:]],
+            [('--count;', 11, 'LEFT'), ('old', 12, 'LEFT'), ('++count;', 11, 'RIGHT'), ('new', 12, 'RIGHT')],
         )
+        comment = file_data['lines'][-1]['comments'][0]
+        self.assertEqual(comment['body'], 'Existing inline comment.')
+        self.assertEqual(comment['replies'][0]['body'], 'Existing reply.')
         self.assertEqual(response.context['commit_id'], 'head-sha')
         self.assertEqual(mock_get.call_count, 3)
 
