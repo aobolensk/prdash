@@ -1022,26 +1022,35 @@ class ReferencePluginIntegrationTests(TestCase):
 
     @patch('requests.put')
     def test_pr_preview_merges_pull_request(self, mock_put):
-        mock_put.return_value = MagicMock(status_code=200)
         plugin = self._plugin(
             'github_pr_preview',
             'prdash_github_pr_preview',
             'GitHubPRPreviewPlugin',
         )
-        response = plugin.merge(self._request_info('POST', form_params={
-            'owner': 'owner',
-            'repository': 'repo',
-            'number': '123',
-        }), {})
+        form_params = {'owner': 'owner', 'repository': 'repo', 'number': '123'}
+        request = self._request_info('POST', form_params={**form_params, 'commit_id': 'head-sha'})
 
-        self.assertEqual(
-            json.loads(response.headers['HX-Trigger'])['githubPRPreviewToast'],
-            {'message': 'Pull request merged.', 'type': 'success'},
-        )
-        self.assertEqual(
-            mock_put.call_args.args[0],
-            'https://api.github.com/repos/owner/repo/pulls/123/merge',
-        )
+        for status, trigger in (
+            (200, {'githubPRPreviewToast': {'message': 'Pull request merged.', 'type': 'success'}}),
+            (409, {'githubPRPreviewReload': {'message': 'The pull request changed. Reload the preview?'}}),
+        ):
+            with self.subTest(status=status):
+                mock_put.reset_mock()
+                mock_put.return_value = MagicMock(status_code=status)
+                mock_put.return_value.json.return_value = {'message': 'GitHub response'}
+
+                response = plugin.merge(request, {})
+
+                self.assertEqual(json.loads(response.headers['HX-Trigger']), trigger)
+                mock_put.assert_called_once()
+                self.assertEqual(mock_put.call_args.args[0], 'https://api.github.com/repos/owner/repo/pulls/123/merge')
+                self.assertEqual(mock_put.call_args.kwargs.get('json'), {'sha': 'head-sha'})
+
+        mock_put.reset_mock()
+        response = plugin.merge(self._request_info('POST', form_params=form_params), {})
+
+        mock_put.assert_not_called()
+        self.assertIn('githubPRPreviewReload', json.loads(response.headers['HX-Trigger']))
 
     @patch('requests.post')
     def test_rerun_plugin_requests_only_failed_jobs(self, mock_post):

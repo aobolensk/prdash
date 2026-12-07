@@ -390,10 +390,28 @@ class GitHubPRPreviewPlugin:
         )
 
     def merge(self, request, config):
-        return self._put_action(
-            request, 'merge', 200,
-            'GitHub could not merge this pull request.', 'Pull request merged.',
-        )
+        values, token, error_response = self._authorize_action(request)
+        if error_response is not None:
+            return error_response
+        commit_id = request.form_params.get('commit_id', '').strip()
+        if not commit_id:
+            return self._prompt_reload('The previewed commit is unavailable. Reload the preview?')
+        owner, repository, number = values
+        error_message = 'GitHub could not merge this pull request.'
+        try:
+            response = requests.put(
+                f'{GITHUB_API_URL}/repos/{owner}/{repository}/pulls/{number}/merge',
+                headers=self._headers(token),
+                json={'sha': commit_id},
+                timeout=15,
+            )
+        except requests.exceptions.RequestException:
+            return self._toast(error_message)
+        if response.status_code == 409:
+            return self._prompt_reload('The pull request changed. Reload the preview?')
+        if response.status_code != 200:
+            return self._toast(self._error_message(response, error_message))
+        return self._toast('Pull request merged.', 'success')
 
     def enable_auto_merge(self, request, config):
         values, token, error_response = self._authorize_action(request)
@@ -442,6 +460,12 @@ class GitHubPRPreviewPlugin:
                 'body': NestedTemplate(TemplateResource(PACKAGE, 'templates/preview.html'), context),
             },
         )
+
+    @staticmethod
+    def _prompt_reload(message):
+        return PluginNoContent(headers={
+            'HX-Trigger': json.dumps({'githubPRPreviewReload': {'message': message}}),
+        })
 
     @staticmethod
     def _toast(message, toast_type='error'):

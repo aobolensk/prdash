@@ -21,19 +21,23 @@
         });
     }
 
+    function loadPreview(content, url) {
+        content.dataset.previewUrl = url;
+        content.textContent = 'Loading diff...';
+        fetch(url, {credentials: 'same-origin'})
+            .then(function(response) { return response.text(); })
+            .then(function(html) { content.innerHTML = html; formatDates(content); window.htmx.process(content); })
+            .catch(function() { content.textContent = 'Could not load the pull request diff.'; });
+    }
+
     document.addEventListener('click', function(event) {
         const openLink = event.target.closest('.github-pr-preview-open');
         if (openLink) {
             if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
             const element = dialog();
-            const content = element.querySelector('.github-pr-preview-content');
-            content.textContent = 'Loading diff...';
+            loadPreview(element.querySelector('.github-pr-preview-content'), openLink.href);
             element.showModal();
-            fetch(openLink.href, {credentials: 'same-origin'})
-                .then(function(response) { return response.text(); })
-                .then(function(html) { content.innerHTML = html; formatDates(content); window.htmx.process(content); })
-                .catch(function() { content.textContent = 'Could not load the pull request diff.'; });
             return;
         }
         const element = event.target.closest('#github-pr-preview-dialog');
@@ -70,6 +74,19 @@
     document.addEventListener('githubPRPreviewToast', function(event) {
         const toast = event.detail.value || event.detail;
         window.showToast(toast.message, toast.type);
+    });
+
+    document.addEventListener('githubPRPreviewReload', function(event) {
+        const element = event.target.closest('#github-pr-preview-dialog');
+        if (!element) return;
+        const content = element.querySelector('.github-pr-preview-content');
+        if (content && !element.open) return;
+        if (!window.confirm(event.detail.message)) return;
+        if (content) {
+            loadPreview(content, content.dataset.previewUrl);
+        } else {
+            window.location.reload();
+        }
     });
 
     formatDates(document);
