@@ -1039,25 +1039,46 @@ class ReferencePluginIntegrationTests(TestCase):
             'prdash_github_actions_rerun_failed_jobs',
             'GitHubActionsRerunFailedJobsPlugin',
         )
-        response = plugin.rerun(self._request_info(
+        form_params = {'owner': 'owner', 'repository': 'repo'}
+        request = self._request_info(
             'POST',
-            form_params={'owner': 'owner', 'repository': 'repo'},
+            form_params=form_params,
             form_lists={'run_id': ['42', '7', '42']},
-        ), {})
+        )
+        base_url = 'https://api.github.com/repos/owner/repo/actions/runs'
+        urls = {run_id: f'{base_url}/{run_id}/rerun-failed-jobs' for run_id in ('7', '42')}
 
+        response = plugin.rerun(request, {})
         self.assertEqual(
             json.loads(response.headers['HX-Trigger'])['githubActionsRerunFailedJobsToast'],
             {'message': 'Re-run requested for 2 workflow run(s).', 'type': 'success'},
         )
-        self.assertEqual(mock_post.call_count, 2)
-        self.assertEqual(
-            mock_post.call_args_list[0].args[0],
-            'https://api.github.com/repos/owner/repo/actions/runs/7/rerun-failed-jobs',
-        )
-        self.assertEqual(
-            mock_post.call_args_list[1].args[0],
-            'https://api.github.com/repos/owner/repo/actions/runs/42/rerun-failed-jobs',
-        )
+        self.assertEqual([call.args[0] for call in mock_post.call_args_list], list(urls.values()))
+
+        accepted = MagicMock(status_code=201)
+        busy = MagicMock(status_code=422)
+        busy.json.return_value = {'message': 'Workflow run is already running.'}
+        for pending_id, accepted_id in (('7', '42'), ('42', '7')):
+            with self.subTest(pending_id=pending_id):
+                mock_post.reset_mock()
+                mock_post.side_effect = [busy if run_id == pending_id else accepted for run_id in urls] + [accepted]
+
+                response = plugin.rerun_track(request, {})
+                self.assertEqual(response.data['outcome'], 'retry')
+                run_outcomes = response.data['run_outcomes']
+                self.assertEqual(run_outcomes, {pending_id: 'retry', accepted_id: 'success'})
+
+                pending_ids = [run_id for run_id in urls if run_outcomes.get(run_id) != 'success']
+                response = plugin.rerun_track(self._request_info(
+                    'POST',
+                    form_params=form_params,
+                    form_lists={'run_id': pending_ids},
+                ), {})
+                self.assertEqual(response.data['outcome'], 'success')
+                self.assertEqual(
+                    [call.args[0] for call in mock_post.call_args_list],
+                    [*urls.values(), urls[pending_id]],
+                )
 
     @patch('requests.post')
     def test_rerun_plugin_reports_github_errors_as_toasts(self, mock_post):

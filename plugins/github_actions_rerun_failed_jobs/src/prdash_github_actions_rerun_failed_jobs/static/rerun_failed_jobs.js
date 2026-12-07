@@ -1,7 +1,6 @@
 (function() {
     var POLL_INTERVAL_MS = 60000;
     var tracking = new Map();
-    var requesting = new Set();
 
     function csrfToken() {
         var el = document.querySelector('[name=csrfmiddlewaretoken]');
@@ -33,12 +32,11 @@
     }
 
     function stopTracking(key) {
-        var timerId = tracking.get(key);
-        if (timerId !== undefined) {
-            clearTimeout(timerId);
+        var state = tracking.get(key);
+        if (state) {
+            clearTimeout(state.timerId);
             tracking.delete(key);
         }
-        requesting.delete(key);
         var menu = findMenu(key);
         if (menu) {
             setTrackingUI(menu, false);
@@ -47,14 +45,14 @@
     }
 
     // Shared by tick() and the post-swap listener since htmx swaps replace PR cards with fresh DOM nodes.
-    function resync(key) {
+    function resync(state, key) {
         var menu = findMenu(key);
         if (!menu) {
             stopTracking(key);
             return null;
         }
         setTrackingUI(menu, true);
-        setRequestSpinner(menu, requesting.has(key));
+        setRequestSpinner(menu, state.requesting);
         return menu;
     }
 
@@ -72,11 +70,11 @@
         });
     }
 
-    function attemptRerun(menu) {
+    function attemptRerun(menu, pendingIds) {
         var formData = new FormData();
         formData.append('owner', menu.dataset.owner);
         formData.append('repository', menu.dataset.repository);
-        (menu.dataset.runIds || '').split(',').filter(Boolean).forEach(function(runId) {
+        pendingIds.forEach(function(runId) {
             formData.append('run_id', runId);
         });
         return postAction(menu.dataset.url, formData, 'retrying');
@@ -90,34 +88,33 @@
         return postAction(menu.dataset.updateBranchUrl, formData, 'updating the branch');
     }
 
-    function finishRequest(key, menu) {
-        requesting.delete(key);
-        if (!tracking.has(key)) return false;
-        setRequestSpinner(findMenu(key) || menu, false);
+    function finishRequest(key, state) {
+        if (tracking.get(key) !== state) return false;
+        state.requesting = false;
+        var menu = findMenu(key);
+        if (menu) setRequestSpinner(menu, false);
         return true;
     }
 
     function tick(key) {
-        if (!tracking.has(key)) return;
-        requesting.add(key);
-        var menu = resync(key);
-        if (!menu) {
-            requesting.delete(key);
-            return;
-        }
-        attemptRerun(menu).then(function(result) {
-            if (!finishRequest(key, menu)) return;
-            if (result.outcome === 'success') {
-                window.showToast(result.message, 'success');
-                stopTracking(key);
-            } else if (result.outcome === 'retry') {
-                tracking.set(key, setTimeout(function() { tick(key); }, POLL_INTERVAL_MS));
-            } else {
-                window.showToast(result.message, 'error');
-                stopTracking(key);
+        var state = tracking.get(key);
+        if (!state) return;
+        state.requesting = true;
+        var menu = resync(state, key);
+        if (!menu) return;
+        attemptRerun(menu, state.pendingIds).then(function(result) {
+            if (!finishRequest(key, state)) return;
+            if (result.outcome === 'retry') {
+                state.pendingIds = state.pendingIds.filter(function(runId) {
+                    return result.run_outcomes[runId] !== 'success';
+                });
+                state.timerId = setTimeout(function() { tick(key); }, POLL_INTERVAL_MS);
+                return;
             }
+            window.showToast(result.message, result.outcome === 'success' ? 'success' : 'error');
+            stopTracking(key);
         }).catch(function() {
-            if (!finishRequest(key, menu)) return;
+            if (!finishRequest(key, state)) return;
             window.showToast('Lost connection while tracking CI status.', 'error');
             stopTracking(key);
         });
@@ -125,8 +122,11 @@
 
     function startTracking(menu) {
         var key = menu.dataset.key;
-        tracking.set(key, null);
-        setTrackingUI(menu, true);
+        tracking.set(key, {
+            timerId: null,
+            requesting: false,
+            pendingIds: (menu.dataset.runIds || '').split(',').filter(Boolean),
+        });
         window.showToast('Tracking CI status. Will retry automatically once available.', 'success');
         tick(key);
     }
@@ -141,7 +141,7 @@
             if (tracking.size === 0) return;
             var target = event.detail.target;
             if (target && target.id === 'pr-content') {
-                tracking.forEach(function(_, key) { resync(key); });
+                tracking.forEach(resync);
             }
         });
 
