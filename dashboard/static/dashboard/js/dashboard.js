@@ -1676,7 +1676,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     document.body.addEventListener('repoChanged', function(evt) {
-        const currentRepo = evt.detail.value || evt.detail;
+        const currentRepo = evt.detail.value ?? evt.detail;
         const dashboard = document.getElementById('dashboard-layout');
         if (dashboard) {
             dashboard.dataset.currentRepo = currentRepo;

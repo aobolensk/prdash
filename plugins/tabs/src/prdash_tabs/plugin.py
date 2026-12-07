@@ -29,7 +29,7 @@ class TabsPlugin:
         ))
 
     def head_context(self, request, config):
-        if not getattr(request, 'path', '').startswith('/prs'):
+        if not getattr(request, 'path', '').startswith(('/prs/', '/issues/')):
             return {}
         assets = resources.files(PACKAGE).joinpath('static')
         return {

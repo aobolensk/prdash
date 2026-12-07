@@ -4,14 +4,16 @@
         my_prs_merged: 'My PRs: Merged',
         author_prs: 'PRs by Author',
         review_requests: 'Review Requests',
-        assigned: 'Assigned'
+        assigned: 'Assigned',
+        issues: 'Assigned Issues'
     };
     const tabShortLabels = {
         my_prs: 'M',
         my_prs_merged: 'G',
         author_prs: 'A',
         review_requests: 'R',
-        assigned: 'D'
+        assigned: 'D',
+        issues: 'I'
     };
     const currentScript = document.currentScript;
     const storageKey = 'prdash-tabs:' +
@@ -101,7 +103,7 @@
         if (isPluginTab(tab)) return tab;
         if (tab === 'author' || tab === 'author_merged' || tab === 'author_prs') return 'author_prs';
         if (tab === 'review_requests') return 'review_requests';
-        if (tab === 'assigned') return 'assigned';
+        if (tab === 'assigned' || tab === 'issues') return tab;
         return 'my_prs';
     }
 
@@ -121,13 +123,14 @@
 
     function repoForUrl(group, url) {
         if (group === 'author_prs' || isPluginTab(group)) return '';
-        if (/\/prs\/(?:merged|review-requests|assigned)(?:\/|\?|$)/.test(url)) return '';
-        const match = url.match(/\/prs\/([^/]+)\/([^/?]+)(?:\/|\?|$)/);
+        if (/^\/prs\/(?:merged|review-requests|assigned)(?:\/|\?|$)/.test(url)) return '';
+        const match = url.match(/^\/(?:prs|issues)\/([^/?]+)\/([^/?]+)(?:\/|\?|$)/);
         return match ? match[1] + '/' + match[2] : '';
     }
 
     function groupForUrl(url) {
         const path = url.split('?')[0];
+        if (/^\/issues(?:\/|$)/.test(path)) return 'issues';
         const pluginPage = path.match(/\/prs\/_plugins\/([^/]+)\/([^/]+)(?:\/|$)/);
         if (pluginPage) return 'plugin:' + pluginPage[1] + ':' + pluginPage[2];
         if (/\/prs\/by-author(?:\/|$)/.test(path)) return 'author_prs';
@@ -398,6 +401,11 @@
         const currentTab = activeTab.currentTab || defaultTabForGroup(activeTab.id);
         layout.dataset.currentTab = currentTab;
         layout.dataset.currentRepo = activeTab.currentRepo || '';
+        if (currentTab === 'issues') {
+            const path = activeTab.url.split('?')[0];
+            const closed = /^\/issues\/(?:[^/]+\/[^/]+\/)?closed\/?$/.test(path);
+            layout.dataset.currentIssueState = closed ? 'closed' : 'open';
+        }
         const activeGroup = groupForTab(currentTab);
         document.querySelectorAll('.sidebar-link[data-tab]').forEach(function(link) {
             link.classList.toggle('active', link.dataset.tab === activeGroup);
@@ -429,9 +437,9 @@
         }
     }
 
-    function requestTab(tab, url) {
+    function requestTab(tab, url, fromHistory = false) {
         const previousTab = activeTab;
-        captureActive();
+        if (!fromHistory) captureActive();
         abortRequests();
         if (previousTab && previousTab !== tab) scheduleBackgroundRefresh(previousTab);
         const source = document.createElement('a');
@@ -606,7 +614,12 @@
         const currentGroup = tabIdForCurrent(layout.dataset.currentTab || 'my_prs');
         const url = currentUrl();
         tabs = saved.map(function(tab) {
-            if (tab.id === 'my_prs' && groupForUrl(tab.url) === 'my_prs_merged') tab.id = 'my_prs_merged';
+            const group = groupForUrl(tab.url);
+            if (tab.id === 'my_prs' && (group === 'my_prs_merged' || group === 'issues')) tab.id = group;
+            if (tab.id === 'issues') {
+                tab.currentTab = 'issues';
+                tab.currentRepo = repoForUrl(tab.id, tab.url);
+            }
             return Object.assign(tab, { label: labelFor(tab.id), html: null });
         }).filter(function(tab, index, all) {
             return all.findIndex(function(other) { return other.id === tab.id; }) === index;
@@ -694,7 +707,12 @@
         }
     });
 
-    document.addEventListener('htmx:beforeHistoryUpdate', captureActive);
+    document.addEventListener('htmx:beforeHistoryUpdate', function() {
+        if (!activeTab) return;
+        captureActive();
+        // Preserve the tab ID after HTMX saves the departing history entry.
+        updateHistory(activeTab, currentUrl());
+    });
 
     document.addEventListener('htmx:pushedIntoHistory', function(event) {
         if (!activeTab) return;
@@ -753,20 +771,21 @@
 
     window.addEventListener('popstate', function(event) {
         const state = event.state || {};
-        if (state.htmx) return;
-        let tab = tabs.find(function(item) { return item.id === state.prdashTabId; });
+        const url = currentUrl();
+        const group = groupForUrl(url);
+        const knownTab = isKnownTab(state.prdashTabId);
+        if (state.htmx && !knownTab && group !== 'issues') return;
+        // HTMX history snapshots can contain another dashboard tab.
+        if (state.htmx) event.stopImmediatePropagation();
+        const id = group !== 'issues' && knownTab ? state.prdashTabId : group;
+        let tab = tabs.find(function(item) { return item.id === id; });
         if (!tab) {
-            const group = isKnownTab(state.prdashTabId) ? state.prdashTabId : groupForUrl(currentUrl());
-            tab = tabs.find(function(item) { return item.id === group; });
-        }
-        if (!tab) {
-            const group = groupForUrl(currentUrl());
             tab = {
-                id: group,
-                label: labelFor(group),
-                url: currentUrl(),
+                id: id,
+                label: labelFor(id),
+                url: url,
                 html: null,
-                currentTab: defaultTabForGroup(group),
+                currentTab: defaultTabForGroup(id),
                 currentRepo: '',
                 search: null,
                 scrollTop: 0
@@ -774,19 +793,17 @@
             tabs.push(tab);
             renderTabs();
         }
-        tab.url = currentUrl();
-        activateFromHistory(tab);
+        activateFromHistory(tab, url);
     });
 
-    function activateFromHistory(tab) {
+    function activateFromHistory(tab, url) {
+        if (tab.url !== url || tab.html === null || tab.html === undefined) {
+            requestTab(tab, url, true);
+            return;
+        }
         const previousTab = activeTab;
         abortRequests();
         if (previousTab && previousTab !== tab) scheduleBackgroundRefresh(previousTab);
-        if (tab.html === null || tab.html === undefined) {
-            tab.url = currentUrl();
-            requestTab(tab, tab.url);
-            return;
-        }
         activeTab = tab;
         updateSidebarSelection();
         setSearchState(tab.search);

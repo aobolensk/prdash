@@ -431,6 +431,18 @@ plugin = UIContextPlugin()
 
         self.assertEqual(result, 'Updated /example/')
 
+    def test_tabs_script_renders_on_repo_closed_issues(self):
+        manager = PluginManager()
+        self.addCleanup(manager._shutdown_all)
+        manager.discover()
+        manager.configure_user(self.user, {'tabs'})
+        request = self.factory.get(reverse('dashboard:repo_closed_assigned_issues_list', args=['org', 'core']))
+        request.user = self.user
+
+        head = manager.render_slot('head', Context({'request': request}))
+
+        self.assertIn(reverse('dashboard:plugin_asset', args=['tabs', 'tabs.js']), head)
+
     def test_dependency_must_remain_enabled_for_plugin_execution(self):
         tempdir = TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
