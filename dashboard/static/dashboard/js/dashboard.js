@@ -1720,6 +1720,9 @@ document.addEventListener('DOMContentLoaded', function() {
         if (elt.id === 'auto-refresh-container' && elt.dataset.renderHash) {
             evt.detail.headers['X-PR-Render-Hash'] = elt.dataset.renderHash;
         }
+        if (elt.id === 'pr-suggestions' && elt.firstElementChild) {
+            evt.detail.headers['X-PR-Suggestions-Hash'] = elt.firstElementChild.dataset.renderHash;
+        }
 
         const dashboard = document.getElementById('dashboard-layout');
         if (!dashboard) return;

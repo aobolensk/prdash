@@ -18,6 +18,7 @@ from urllib3.exceptions import MaxRetryError
 
 from prdash import pr_search
 from prdash.plugin_api import GITHUB_API_VERSION
+from .pr_suggestions import find_pr_suggestions
 
 
 logger = logging.getLogger(__name__)
@@ -592,6 +593,7 @@ class GitHubClient:
         operation: str = 'GitHub GraphQL query',
         token: Optional[str] = None,
         max_attempts: int = GRAPHQL_RETRY_ATTEMPTS,
+        ignore_error: Optional[Callable[[dict], bool]] = None,
     ) -> Optional[dict]:
         """Execute a GitHub GraphQL query with retries and safe error reporting."""
         token = token or self._get_token()
@@ -653,6 +655,9 @@ class GitHubClient:
 
                 # Handle GraphQL errors from 200 response
                 errors = data.get('errors')
+                if errors and ignore_error is not None:
+                    errors = [error for error in errors if not (isinstance(error, dict) and ignore_error(error))]
+                    data['errors'] = errors
                 if errors:
                     for error in errors:
                         if not isinstance(error, dict):
@@ -730,6 +735,13 @@ class GitHubClient:
         message = e.data.get('message', '') if hasattr(e, 'data') and isinstance(e.data, dict) else str(e)
 
         self._handle_error(owner, name, status_code=status_code, message=message)
+
+    def get_pr_suggestions(self, enabled_repos: list[str]) -> list[dict]:
+        if not enabled_repos:
+            return []
+        return find_pr_suggestions(
+            self.user.id, self.get_username(), self._get_token(), enabled_repos, self._post_graphql,
+        )
 
     def validate_repo(self, owner: str, name: str) -> tuple[bool, str]:
         """Validate that a repository exists and is accessible."""

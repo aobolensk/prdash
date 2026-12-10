@@ -3,7 +3,8 @@ from django.http import Http404, HttpResponse, HttpResponseNotModified, JsonResp
 from django.contrib import messages
 from django.contrib.auth import login, logout
 from django.contrib.auth.decorators import login_required
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db import connections
@@ -458,8 +459,9 @@ def _pr_list_page_title(active_tab, plugin_page, current_repo):
     return f'{page_title} - PR Dashboard'
 
 
-def _render_pr_list_page(request, context):
+def _render_pr_list_page(request, context, *, user_prefs):
     context['plugin_pages'] = plugin_manager.pr_list_pages(request.user, request)
+    context['show_pr_suggestions'] = user_prefs.show_pr_suggestions
     response = render(request, 'dashboard/pr_list.html', context)
     add_never_cache_headers(response)
     patch_vary_headers(response, ['HX-Request'])
@@ -489,7 +491,7 @@ def _pr_list_shell(request, repos, active_tab, owner, repo, plugin_page, query, 
         'plugin_page': plugin_page,
         'defer_content_url': request.get_full_path(),
     }
-    return _render_pr_list_page(request, context)
+    return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
 
 def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
@@ -684,7 +686,7 @@ def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
         response['HX-Trigger'] = json.dumps(triggers)
         return response
 
-    return _render_pr_list_page(request, context)
+    return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
 
 @login_required
@@ -857,14 +859,10 @@ def _issue_list_view(request, *, state, owner=None, repo=None):
             'auto_refresh_interval': user_prefs.get_auto_refresh_interval_seconds_for_tab('issues'),
             'auto_refresh_interval_mins': user_prefs.get_auto_refresh_interval_for_tab('issues'),
             'pr_counts': _cached_pr_counts(request.user, profile),
-            'plugin_pages': plugin_manager.pr_list_pages(request.user, request),
             'current_url': request.path,
             'defer_content_url': request.get_full_path(),
         }
-        response = render(request, 'dashboard/pr_list.html', context)
-        add_never_cache_headers(response)
-        patch_vary_headers(response, ['HX-Request'])
-        return response
+        return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
     client = GitHubClient(request.user)
     repo_tuples = (
@@ -1230,6 +1228,24 @@ def toggle_repo(request, repo_id):
 
 
 @login_required
+@require_GET
+@never_cache
+def pr_suggestions(request):
+    if not _get_user_preferences(request.user).show_pr_suggestions:
+        return HttpResponse(headers={'HX-Reswap': 'delete'})
+
+    repos = TrackedRepository.objects.filter(user=request.user, profile=request.repository_profile, enabled=True)
+    suggestions = GitHubClient(request.user).get_pr_suggestions([repo.full_name for repo in repos])
+    render_hash = hashlib.sha256(json.dumps(suggestions).encode()).hexdigest()
+    if request.headers.get('X-PR-Suggestions-Hash') == render_hash:
+        return HttpResponse(status=204)
+    return render(request, 'dashboard/partials/_pr_suggestions.html', {
+        'suggestions': suggestions,
+        'render_hash': render_hash,
+    })
+
+
+@login_required
 def settings(request):
     """User settings page."""
     pat = PersonalAccessToken.objects.filter(user=request.user).first()
@@ -1325,6 +1341,7 @@ def save_preferences(request):
     defaults = {
         'pr_list_page_size': parse_page_size(),
         'highlight_unread_prs': request.POST.get('highlight_unread_prs') == 'on',
+        'show_pr_suggestions': request.POST.get('show_pr_suggestions') == 'on',
     }
     for category, _ in AUTO_REFRESH_CATEGORIES:
         defaults[f'auto_refresh_{category}'] = request.POST.get(f'auto_refresh_{category}') == 'on'

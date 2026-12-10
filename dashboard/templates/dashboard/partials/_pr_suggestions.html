@@ -1,0 +1,19 @@
+<section class="pr-suggestions" data-render-hash="{{ render_hash }}"{% if not suggestions %} hidden{% endif %}>
+    {% if suggestions %}
+        <h2>Recently pushed branches</h2>
+        <ul>
+            {% for suggestion in suggestions %}
+                <li>
+                    <div class="pr-suggestion-branch">
+                        <strong>{{ suggestion.branch }}</strong>
+                        <span>{{ suggestion.source }}{% if suggestion.source != suggestion.base %} to {{ suggestion.base }}{% endif %}</span>
+                    </div>
+                    <a class="btn btn-primary btn-small" href="{{ suggestion.url }}" target="_blank" rel="noopener"
+                       aria-label="Create pull request for {{ suggestion.branch }} in {{ suggestion.base }}">
+                        Create pull request
+                    </a>
+                </li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+</section>
