@@ -2,6 +2,7 @@
 import json
 import logging
 import random
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -36,9 +37,26 @@ GRAPHQL_TRANSIENT_STATUS_CODES = {502, 503, 504}
 GRAPHQL_RATE_LIMIT_COOLDOWN_SECONDS = 60
 SEARCH_QUERY_MAX_LENGTH = 2000
 
+DEPENDENCY_PHRASE_RE = re.compile(
+    r'\b(?:depends?\s+(?:on|upon)|dependent\s+on|blocked\s+by|requires?|needs?|dependenc(?:y|ies))\b\s*:?',
+    re.IGNORECASE,
+)
+PULL_REQUEST_REFERENCE_RE = re.compile(
+    r'''(?ix)
+    https?://github\.com/(?P<url_owner>[a-z0-9-]+)/(?P<url_repo>[a-z0-9_.-]+)/(?:pull|pulls)/(?P<url_number>\d+)
+    |
+    (?:(?P<owner>[a-z0-9-]+)/(?P<repo>[a-z0-9_.-]+))?\#(?P<number>\d+)(?![a-z0-9])
+    '''
+)
+MARKDOWN_PULL_REQUEST_LINK_RE = re.compile(
+    r'\[[^\]]*\]\((https?://github\.com/[a-z0-9-]+/[a-z0-9_.-]+/(?:pull|pulls)/\d+)\)',
+    re.IGNORECASE,
+)
+
 PR_GRAPHQL_FIELDS = '''
     number
     title
+    body
     url
     author {
         login
@@ -235,6 +253,24 @@ class LinkedIssue:
 
 
 @dataclass(slots=True)
+class PullRequestDependency:
+    """Represents a pull request referenced as a dependency."""
+    number: int
+    url: str
+    repo_owner: str
+    repo_name: str
+    status: str = 'unknown'
+
+    @property
+    def repo_full_name(self) -> str:
+        return f"{self.repo_owner}/{self.repo_name}"
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        return self.repo_owner.casefold(), self.repo_name.casefold(), self.number
+
+
+@dataclass(slots=True)
 class IssueInfo:
     """Represents a GitHub issue assigned to the current user."""
     number: int
@@ -285,6 +321,7 @@ class PullRequestInfo:
     auto_merge_enabled_by: Optional[str] = None
     is_queued: bool = False
     linked_issues: list[LinkedIssue] = None
+    dependencies: list[PullRequestDependency] = None
     last_commit_at: Optional[datetime] = None
     # plugin_id -> JSON data from the pr_list.process hook of that plugin
     plugin_annotations: dict[str, Any] = field(default_factory=dict)
@@ -292,6 +329,8 @@ class PullRequestInfo:
     def __post_init__(self):
         if self.linked_issues is None:
             self.linked_issues = []
+        if self.dependencies is None:
+            self.dependencies = []
 
     @property
     def repo_full_name(self) -> str:
@@ -847,6 +886,7 @@ class GitHubClient:
                 if pr_info:
                     result.append(pr_info)
 
+            self._attach_dependency_statuses(result)
             return result
 
         except Exception:
@@ -888,6 +928,7 @@ class GitHubClient:
                 if progress:
                     progress('Fetching PR details', done, len(all_prs))
 
+        self._attach_dependency_statuses(result)
         return result
 
     def _fetch_pr_batch_multi_repo(
@@ -948,6 +989,133 @@ class GitHubClient:
                 result.append(pr_info)
 
         return result
+
+    @staticmethod
+    def _parse_pull_request_dependencies(
+        body: Optional[str], owner: str, name: str,
+    ) -> list[PullRequestDependency]:
+        """Find PR references that follow dependency wording in the same sentence."""
+        if not body:
+            return []
+
+        body = MARKDOWN_PULL_REQUEST_LINK_RE.sub(r'\1', body)
+        dependencies = []
+        seen = set()
+
+        def add_reference(reference):
+            ref_owner = reference.group('url_owner') or reference.group('owner') or owner
+            ref_name = reference.group('url_repo') or reference.group('repo') or name
+            number = int(reference.group('url_number') or reference.group('number'))
+            if ref_owner.casefold() == owner.casefold() and ref_name.casefold() == name.casefold():
+                ref_owner, ref_name = owner, name
+            key = (ref_owner.casefold(), ref_name.casefold(), number)
+            if key in seen:
+                return
+
+            seen.add(key)
+            dependencies.append(PullRequestDependency(
+                number=number,
+                url=f'https://github.com/{ref_owner}/{ref_name}/pull/{number}',
+                repo_owner=ref_owner,
+                repo_name=ref_name,
+            ))
+
+        for line in body.splitlines():
+            for sentence in re.split(r'(?<=[.!?;])\s+', line):
+                dependency_phrases = list(DEPENDENCY_PHRASE_RE.finditer(sentence))
+                for phrase in dependency_phrases:
+                    reference = PULL_REQUEST_REFERENCE_RE.search(sentence, phrase.end())
+                    if not reference or ';' in sentence[phrase.end():reference.start()]:
+                        continue
+                    add_reference(reference)
+                    cursor = reference.end()
+                    while True:
+                        separator = re.match(
+                            r'\s*(?:,|\b(?:and|or)\b)\s*'
+                            r'(?:(?:another|the)\s+)?(?:(?:pull\s+request|pr)\s+)?',
+                            sentence[cursor:],
+                            re.IGNORECASE,
+                        )
+                        if not separator:
+                            break
+                        next_start = cursor + separator.end()
+                        next_reference = PULL_REQUEST_REFERENCE_RE.match(sentence, next_start)
+                        if not next_reference:
+                            break
+                        add_reference(next_reference)
+                        cursor = next_reference.end()
+
+        return dependencies
+
+    def _attach_dependency_statuses(self, prs: list[PullRequestInfo]) -> None:
+        """Resolve referenced PRs in bounded GraphQL batches and omit issue references."""
+        dependencies = {}
+        for pr in prs:
+            for dependency in pr.dependencies:
+                dependencies.setdefault(dependency.key, dependency)
+
+        if not dependencies:
+            return
+
+        dependency_items = list(dependencies.items())
+        resolved = {}
+        for batch in self._iter_chunks(dependency_items, GRAPHQL_PR_BATCH_SIZE):
+            selections = []
+            aliases = {}
+            for index, (key, dependency) in enumerate(batch):
+                alias = f'd{index}'
+                aliases[alias] = key
+                selections.append(f'''
+                    {alias}: repository(
+                        owner: {json.dumps(dependency.repo_owner)}
+                        name: {json.dumps(dependency.repo_name)}
+                    ) {{
+                        pullRequest(number: {dependency.number}) {{
+                            state
+                            mergedAt
+                        }}
+                    }}
+                ''')
+
+            query = f'''
+                query {{
+                    {' '.join(selections)}
+                }}
+            '''
+            try:
+                data = self._post_graphql(query, operation='PR dependency status GraphQL query')
+            except Exception:
+                logger.exception('PR dependency status lookup failed')
+                data = None
+            if not isinstance(data, dict):
+                for key, _ in batch:
+                    resolved[key] = 'unknown'
+                continue
+
+            query_data = data.get('data')
+            if not isinstance(query_data, dict):
+                for key, _ in batch:
+                    resolved[key] = 'unknown'
+                continue
+            for alias, key in aliases.items():
+                pr_data = (query_data.get(alias) or {}).get('pullRequest')
+                if not pr_data:
+                    continue
+                if pr_data.get('mergedAt'):
+                    resolved[key] = 'merged'
+                else:
+                    state = (pr_data.get('state') or '').lower()
+                    if state in {'open', 'closed'}:
+                        resolved[key] = state
+
+        for pr in prs:
+            valid_dependencies = []
+            for dependency in pr.dependencies:
+                status = resolved.get(dependency.key)
+                if status is not None:
+                    dependency.status = status
+                    valid_dependencies.append(dependency)
+            pr.dependencies = valid_dependencies
 
     def _paginate_pr_review_connections(self, pr_data: dict, owner: str, name: str) -> None:
         """Append remaining review and review-thread pages to a PR response."""
@@ -1332,6 +1500,9 @@ class GitHubClient:
                 for issue in pr_data.get('closingIssuesReferences', {}).get('nodes', [])
                 if issue
             ]
+            dependencies = self._parse_pull_request_dependencies(
+                pr_data.get('body'), owner, name,
+            )
             return PullRequestInfo(
                 number=pr_data['number'],
                 title=pr_data['title'],
@@ -1357,6 +1528,7 @@ class GitHubClient:
                 auto_merge_enabled_by=auto_merge_enabled_by,
                 is_queued=is_queued,
                 linked_issues=linked_issues,
+                dependencies=dependencies,
                 last_commit_at=last_commit_at,
             )
         except Exception:

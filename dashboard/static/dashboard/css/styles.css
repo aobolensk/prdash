@@ -1403,6 +1403,46 @@ a:hover {
     white-space: nowrap;
 }
 
+.pr-dependencies {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+
+.pr-dependency {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--color-text-muted);
+    font-size: 11px;
+    text-decoration: none;
+}
+
+.pr-dependency-open {
+    color: var(--color-success);
+}
+
+.pr-dependency-merged {
+    color: #8250df;
+}
+
+[data-theme="dark"] .pr-dependency-merged {
+    color: #a371f7;
+}
+
+.pr-dependency-closed {
+    color: var(--color-danger);
+}
+
+.pr-dependency-icon {
+    flex-shrink: 0;
+}
+
+.pr-dependency:hover {
+    text-decoration: underline;
+}
+
 .pr-issue-icon {
     color: var(--color-text-muted);
     flex-shrink: 0;

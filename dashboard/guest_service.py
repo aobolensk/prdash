@@ -12,7 +12,7 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from .github_client import CIStatus, PullRequestInfo, ReviewStatus
+from .github_client import CIStatus, GitHubClient, PullRequestInfo, ReviewStatus
 from prdash.plugin_api import GITHUB_API_VERSION
 
 
@@ -128,6 +128,7 @@ def fetch_public_open_pull_requests(owner, name, page=1):
         pull_requests.append({
             'number': item['number'],
             'title': str(item.get('title') or ''),
+            'body': str(item.get('body') or ''),
             'url': f'https://github.com/{owner}/{name}/pull/{item["number"]}',
             'author': str(author.get('login') or 'Unknown'),
             'author_avatar': str(author.get('avatar_url') or ''),
@@ -229,6 +230,9 @@ def fetch_guest_dashboard_pull_requests(repositories, page=1, page_size=25):
                     additions=0,
                     deletions=0,
                     branch_name=row['branch_name'],
+                    dependencies=GitHubClient._parse_pull_request_dependencies(
+                        row.get('body'), repository['owner'], repository['name'],
+                    ),
                     head_repo_owner=row['head_repo_owner'],
                     head_repo_name=row['head_repo_name'],
                     head_sha=row['head_sha'],
@@ -412,22 +416,61 @@ def _fetch_public_ci_status(pr):
     return status
 
 
+def _fetch_public_dependency_status(dependency):
+    cache_key = f'guest_pr_dependency:{dependency.repo_full_name.casefold()}:{dependency.number}'
+    payload = _cached_public_json(
+        f'{GITHUB_REST_API}/repos/{quote(dependency.repo_owner, safe="")}/'
+        f'{quote(dependency.repo_name, safe="")}/pulls/{dependency.number}',
+        cache_key,
+        GUEST_PR_CACHE_SECONDS,
+    )
+    if isinstance(payload, dict) and '_guest_api_unavailable' in payload:
+        return None if payload['_guest_api_unavailable'] == 404 else 'unknown'
+    if not isinstance(payload, dict):
+        return None
+    if payload.get('merged_at'):
+        return 'merged'
+    state = str(payload.get('state') or '').lower()
+    return state if state in {'open', 'closed'} else 'unknown'
+
+
 def enrich_guest_pull_requests(pull_requests):
     """Add diff size and CI state to only the PR cards on the current page."""
     if not pull_requests:
         return
+    page_prs = {
+        (pr.repo_owner.casefold(), pr.repo_name.casefold(), pr.number)
+        for pr in pull_requests
+    }
+    dependencies = {}
+    for pr in pull_requests:
+        for dependency in pr.dependencies:
+            if dependency.key not in page_prs:
+                dependencies.setdefault(dependency.key, dependency)
+
+    dependency_statuses = {}
     with ThreadPoolExecutor(max_workers=min(8, len(pull_requests))) as executor:
         futures = {}
         for pr in pull_requests:
             futures[executor.submit(_fetch_public_diff_stats, pr)] = (pr, 'diff')
             futures[executor.submit(_fetch_public_ci_status, pr)] = (pr, 'ci')
+        for key, dependency in dependencies.items():
+            futures[executor.submit(_fetch_public_dependency_status, dependency)] = (key, 'dependency')
         for future in as_completed(futures):
-            pr, field = futures[future]
+            item, field = futures[future]
             try:
                 result = future.result()
             except Exception:
-                logger.exception('Guest PR enrichment failed for %s #%s', pr.repo_full_name, pr.number)
+                if field == 'dependency':
+                    dependency_statuses[item] = 'unknown'
+                else:
+                    logger.exception('Guest PR enrichment failed for %s #%s', item.repo_full_name, item.number)
                 continue
+            if field == 'dependency':
+                if result is not None:
+                    dependency_statuses[item] = result
+                continue
+            pr = item
             if field == 'diff' and result:
                 pr.additions = result['additions']
                 pr.deletions = result['deletions']
@@ -437,3 +480,14 @@ def enrich_guest_pull_requests(pull_requests):
                 pr.auto_merge_enabled_by = result['auto_merge_enabled_by']
             elif field == 'ci' and result:
                 pr.ci_status = result
+
+    for pr in pull_requests:
+        resolved_dependencies = []
+        for dependency in pr.dependencies:
+            if dependency.key in page_prs:
+                dependency.status = 'open'
+                resolved_dependencies.append(dependency)
+            elif dependency.key in dependency_statuses:
+                dependency.status = dependency_statuses[dependency.key]
+                resolved_dependencies.append(dependency)
+        pr.dependencies = resolved_dependencies
