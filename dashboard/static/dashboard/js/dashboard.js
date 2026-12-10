@@ -1531,6 +1531,11 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     document.body.addEventListener('click', function(evt) {
+        const closeSuggestions = evt.target.closest('.pr-suggestions-close');
+        if (closeSuggestions) {
+            closeSuggestions.closest('#pr-suggestions').hidden = true;
+            return;
+        }
         if (evt.target.closest('#pr-search-toggle')) {
             togglePrSearch();
             return;

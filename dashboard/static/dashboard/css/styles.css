@@ -819,9 +819,21 @@ a:hover {
     background: var(--color-bg-secondary);
 }
 
+.pr-suggestions-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
 .pr-suggestions h2 {
     font-size: 15px;
     margin: 0 0 8px;
+}
+
+.pr-suggestions-close {
+    flex-shrink: 0;
+    margin: -4px -8px 0 0;
 }
 
 .pr-suggestions ul {
