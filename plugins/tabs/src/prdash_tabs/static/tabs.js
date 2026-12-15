@@ -65,8 +65,7 @@
         list.id = 'prdash-tabs';
         list.className = 'prdash-tabs';
         bar.appendChild(list);
-        const searchBar = document.getElementById('pr-search-bar');
-        main.insertBefore(bar, searchBar || main.firstElementChild);
+        main.insertBefore(bar, main.firstElementChild);
         return true;
     }
 
