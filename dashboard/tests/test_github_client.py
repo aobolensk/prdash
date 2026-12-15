@@ -279,7 +279,8 @@ class GitHubClientErrorHandlingTests(TestCase):
 
         with patch.object(self.client, '_get_token', return_value='token'), \
                 patch.object(self.client, '_parse_pr_from_graphql', side_effect=lambda data, o, n: data), \
-                patch.object(self.client, '_paginate_pr_review_connections'):
+                patch.object(self.client, '_paginate_pr_review_connections'), \
+                patch.object(self.client, '_attach_dependency_statuses'):
             result = self.client._fetch_prs_batch_graphql('owner', 'repo', [1, 2])
 
         self.assertEqual(len(result), 2)
@@ -610,7 +611,8 @@ class GitHubClientReviewPaginationTests(TestCase):
             overflow_response,
         ]
 
-        with patch.object(client, '_parse_pr_from_graphql', side_effect=lambda data, owner, name: data):
+        with patch.object(client, '_parse_pr_from_graphql', side_effect=lambda data, owner, name: data), \
+                patch.object(client, '_attach_dependency_statuses'):
             results = client._fetch_prs_batch_graphql('owner', 'repo', [41, 42])
 
         self.assertEqual(len(results), 2)
