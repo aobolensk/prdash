@@ -16,6 +16,7 @@ from dashboard.github_client import (
     PullRequestInfo,
     ReviewStatus,
     _is_hidden_check,
+    _is_unresolved_dependency,
 )
 from dashboard.models import PersonalAccessToken
 
@@ -200,6 +201,14 @@ class GitHubClientCIStatusTests(TestCase):
         self.assertTrue(_is_hidden_check({**error, 'path': ['r1', 'pullRequest', *suite_path]}))
         self.assertFalse(_is_hidden_check({**error, 'type': 'NOT_FOUND'}))
         self.assertFalse(_is_hidden_check({**error, 'path': ['r6', 'pullRequest']}))
+
+    def test_unresolved_dependency_error_matches_only_missing_pr_or_repo(self):
+        error = {'type': 'NOT_FOUND', 'path': ['d2', 'pullRequest']}
+
+        self.assertTrue(_is_unresolved_dependency(error))
+        self.assertTrue(_is_unresolved_dependency({**error, 'path': ['d0']}))
+        self.assertFalse(_is_unresolved_dependency({**error, 'type': 'FORBIDDEN'}))
+        self.assertFalse(_is_unresolved_dependency({**error, 'path': ['d2', 'pullRequest', 'state']}))
 
 
 class GitHubClientTokenTests(TestCase):

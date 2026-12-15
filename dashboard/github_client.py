@@ -196,6 +196,13 @@ def _is_hidden_check(error: dict) -> bool:
     )
 
 
+def _is_unresolved_dependency(error: dict) -> bool:
+    """Dependency references may point to issues or inaccessible repos, which resolve to no PR."""
+    path = error.get('path') or []
+    error_type = error.get('type') or (error.get('extensions') or {}).get('code')
+    return error_type == 'NOT_FOUND' and path[1:] in ([], ['pullRequest'])
+
+
 PR_ACTIVITY_FIELDS = '''
     pageInfo { hasNextPage endCursor }
     nodes {
@@ -1192,7 +1199,11 @@ class GitHubClient:
                 }}
             '''
             try:
-                data = self._post_graphql(query, operation='PR dependency status GraphQL query')
+                data = self._post_graphql(
+                    query,
+                    operation='PR dependency status GraphQL query',
+                    ignore_error=_is_unresolved_dependency,
+                )
             except Exception:
                 logger.exception('PR dependency status lookup failed')
                 data = None
