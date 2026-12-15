@@ -163,6 +163,19 @@ PR_GRAPHQL_FIELDS = '''
     }
 '''
 
+
+def _is_hidden_check(error: dict) -> bool:
+    """Fine-grained PATs cannot read check runs or suites, so GitHub nulls those nodes."""
+    path = error.get('path') or []
+    error_type = error.get('type') or (error.get('extensions') or {}).get('code')
+    return (
+        error_type == 'FORBIDDEN'
+        and len(path) >= 4
+        and path[-4:-1] in (['statusCheckRollup', 'contexts', 'nodes'], ['commit', 'checkSuites', 'nodes'])
+        and isinstance(path[-1], int)
+    )
+
+
 PR_ACTIVITY_FIELDS = '''
     pageInfo { hasNextPage endCursor }
     nodes {
@@ -230,6 +243,7 @@ class CIStatus:
     passed_count: int = 0
     total_count: int = 0
     pending_approval: bool = False
+    checks_hidden: bool = False
     failed_workflow_run_ids: tuple[int, ...] = ()
 
 
@@ -531,6 +545,7 @@ class GitHubClient:
         message: str = '',
         error_type: Optional[str] = None,
         operation: str = 'GitHub request',
+        path: Optional[list] = None,
     ) -> None:
         """Unified error handler for all GitHub API errors.
 
@@ -541,6 +556,7 @@ class GitHubClient:
             message: Error message from API
             error_type: GraphQL error type (if applicable)
             operation: Description of the operation that failed
+            path: GraphQL error path (if applicable)
         """
         repo_name = self._repo_label(owner, name)
         message_lower = message.lower()
@@ -549,7 +565,14 @@ class GitHubClient:
         if status_code:
             logger.warning("%s failed for %s: HTTP %s; %s", operation, repo_name, status_code, message)
         else:
-            logger.warning("%s failed for %s: %s %s", operation, repo_name, error_type or 'Error', message)
+            logger.warning(
+                "%s failed for %s: %s %s%s",
+                operation,
+                repo_name,
+                error_type or 'Error',
+                message,
+                f" (path: {'.'.join(map(str, path))})" if path else '',
+            )
 
         # Check for rate limiting
         if (
@@ -711,6 +734,7 @@ class GitHubClient:
                             error_type=error_type,
                             message=message,
                             operation=operation,
+                            path=error.get('path'),
                         )
 
                 return data
@@ -860,6 +884,7 @@ class GitHubClient:
                 owner=owner,
                 name=name,
                 operation='PR details GraphQL query',
+                ignore_error=_is_hidden_check,
             )
             if data is None:
                 return self._split_and_retry(
@@ -962,6 +987,7 @@ class GitHubClient:
         data = self._post_graphql(
             query,
             operation='Multi-repo PR details GraphQL query',
+            ignore_error=_is_hidden_check,
         )
         if data is None:
             return self._split_and_retry(prs, self._fetch_pr_batch_multi_repo)
@@ -1586,12 +1612,17 @@ class GitHubClient:
 
             contexts_data = rollup.get('contexts', {})
             raw_nodes = contexts_data.get('nodes', [])
+            # Unreadable checks come back as null and count as truncated below.
+            checks_hidden = None in raw_nodes
+            raw_nodes = [node for node in raw_nodes if node is not None]
             # If GitHub truncated the contexts page, a failing check may be
             # off-page; we can't recompute reliably, so trust rollup.state.
             truncated = contexts_data.get('totalCount', 0) > len(raw_nodes)
             contexts = self._drop_superseded_check_runs(raw_nodes)
             total_count = len(contexts)
             check_suites = commits[0].get('commit', {}).get('checkSuites', {}).get('nodes', [])
+            checks_hidden = checks_hidden or None in check_suites
+            check_suites = [suite for suite in check_suites if suite is not None]
             pending_approval = any(
                 suite.get('status') == 'WAITING' or suite.get('conclusion') == 'ACTION_REQUIRED'
                 for suite in check_suites
@@ -1608,6 +1639,7 @@ class GitHubClient:
                 return CIStatus(
                     state=rollup_state or 'unknown',
                     pending_approval=pending_approval,
+                    checks_hidden=checks_hidden,
                 )
 
             if truncated and rollup_state:
@@ -1619,6 +1651,7 @@ class GitHubClient:
                     ),
                     total_count=contexts_data.get('totalCount', total_count),
                     pending_approval=pending_approval,
+                    checks_hidden=checks_hidden,
                 )
 
             success_count = 0
@@ -1679,6 +1712,7 @@ class GitHubClient:
                 passed_count=success_count,
                 total_count=total_count,
                 pending_approval=pending_approval,
+                checks_hidden=checks_hidden,
                 failed_workflow_run_ids=tuple(sorted(failed_workflow_run_ids)),
             )
         except Exception:

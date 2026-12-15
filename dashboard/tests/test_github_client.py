@@ -15,6 +15,7 @@ from dashboard.github_client import (
     GitHubClient,
     PullRequestInfo,
     ReviewStatus,
+    _is_hidden_check,
 )
 from dashboard.models import PersonalAccessToken
 
@@ -163,6 +164,42 @@ class GitHubClientCIStatusTests(TestCase):
         self.assertEqual(ci_status.state, 'success')
         self.assertEqual(ci_status.passed_count, 2)
         self.assertEqual(ci_status.total_count, 2)
+        self.assertFalse(ci_status.checks_hidden)
+
+    def test_unreadable_check_runs_fall_back_to_rollup(self):
+        contexts = {
+            'totalCount': 3,
+            'nodes': [None, None, {'state': 'SUCCESS'}],
+        }
+
+        ci_status = self._client()._parse_ci_status_from_graphql(
+            self._pr_data('FAILURE', contexts)
+        )
+
+        self.assertEqual(ci_status.state, 'failure')
+        self.assertEqual(ci_status.passed_count, 1)
+        self.assertEqual(ci_status.total_count, 3)
+        self.assertTrue(ci_status.checks_hidden)
+
+    def test_unreadable_check_suites_are_flagged(self):
+        pr_data = self._pr_data('SUCCESS', {'totalCount': 1, 'nodes': [{'state': 'SUCCESS'}]})
+        pr_data['commits']['nodes'][0]['commit']['checkSuites'] = {'nodes': [None, {'status': 'COMPLETED'}]}
+
+        ci_status = self._client()._parse_ci_status_from_graphql(pr_data)
+
+        self.assertEqual(ci_status.state, 'success')
+        self.assertTrue(ci_status.checks_hidden)
+
+    def test_hidden_check_error_matches_only_check_nodes(self):
+        rollup_path = ['commits', 'nodes', 0, 'commit', 'statusCheckRollup', 'contexts', 'nodes', 2]
+        suite_path = ['commits', 'nodes', 0, 'commit', 'checkSuites', 'nodes', 3]
+        error = {'type': 'FORBIDDEN', 'path': ['r6', 'pullRequest', *rollup_path]}
+
+        self.assertTrue(_is_hidden_check(error))
+        self.assertTrue(_is_hidden_check({**error, 'path': ['repository', 'pr0', *rollup_path]}))
+        self.assertTrue(_is_hidden_check({**error, 'path': ['r1', 'pullRequest', *suite_path]}))
+        self.assertFalse(_is_hidden_check({**error, 'type': 'NOT_FOUND'}))
+        self.assertFalse(_is_hidden_check({**error, 'path': ['r6', 'pullRequest']}))
 
 
 class GitHubClientTokenTests(TestCase):

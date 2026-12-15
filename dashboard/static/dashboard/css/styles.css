@@ -1141,21 +1141,30 @@ a:hover {
     text-decoration: none;
 }
 
-.pr-ci-approval {
+.pr-ci-approval,
+.pr-ci-hidden {
     position: absolute;
     right: -5px;
-    bottom: -5px;
     width: 13px;
     height: 13px;
     border: 1px solid var(--color-bg);
     border-radius: 50%;
-    background-color: var(--color-warning);
     color: #ffffff;
     display: flex;
     align-items: center;
     justify-content: center;
     font-size: 8px;
     line-height: 1;
+}
+
+.pr-ci-approval {
+    bottom: -5px;
+    background-color: var(--color-warning);
+}
+
+.pr-ci-hidden {
+    top: -5px;
+    background-color: var(--color-text-muted);
 }
 
 .pr-ci-status:hover {

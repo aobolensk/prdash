@@ -15,11 +15,11 @@
     {% endif %}
     <div class="pr-card-header">
         {% if pr.ci_status.total_count > 0 %}
-        <a href="{{ pr.url }}/checks" target="_blank" rel="noopener" class="pr-ci-status pr-ci-{{ pr.ci_status.state }}" title="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}" aria-label="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}">
+        <a href="{{ pr.url }}/checks" target="_blank" rel="noopener" class="pr-ci-status pr-ci-{{ pr.ci_status.state }}" title="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}{% if pr.ci_status.checks_hidden %}, some checks not readable with this token{% endif %}" aria-label="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}{% if pr.ci_status.checks_hidden %}, some checks not readable with this token{% endif %}">
             {% include 'dashboard/partials/_ci_status_icon.html' %}
         </a>
         {% else %}
-        <div class="pr-ci-status pr-ci-{{ pr.ci_status.state }}" title="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}" aria-label="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}">
+        <div class="pr-ci-status pr-ci-{{ pr.ci_status.state }}" title="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}{% if pr.ci_status.checks_hidden %}, some checks not readable with this token{% endif %}" aria-label="CI Status: {{ pr.ci_status.state }}{% if pr.ci_status.pending_approval %}, approval required{% endif %}{% if pr.ci_status.checks_hidden %}, some checks not readable with this token{% endif %}">
             {% include 'dashboard/partials/_ci_status_icon.html' %}
         </div>
         {% endif %}

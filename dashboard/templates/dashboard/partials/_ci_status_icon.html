@@ -10,3 +10,6 @@
 {% if pr.ci_status.pending_approval %}
     <span class="pr-ci-approval" aria-hidden="true">&#128274;</span>
 {% endif %}
+{% if pr.ci_status.checks_hidden %}
+    <span class="pr-ci-hidden" aria-hidden="true">?</span>
+{% endif %}
