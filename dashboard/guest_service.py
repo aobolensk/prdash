@@ -12,7 +12,9 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from .github_client import CIStatus, GitHubClient, PullRequestInfo, ReviewStatus
+from .github_client import (
+    CIStatus, GitHubClient, PullRequestInfo, PullRequestStack, ReviewStatus, StackLayer, without_stack_layers,
+)
 from prdash.plugin_api import GITHUB_API_VERSION
 
 
@@ -24,6 +26,7 @@ GUEST_ERROR_CACHE_SECONDS = 15
 GUEST_PR_PAGE_SIZE = 50
 GUEST_PR_DETAILS_CACHE_SECONDS = 600
 GUEST_CI_CACHE_SECONDS = 300
+GITHUB_STACKS_API_VERSION = '2026-03-10'
 _GUEST_API_UNAVAILABLE = {'_guest_api_unavailable': None}
 
 
@@ -34,14 +37,14 @@ class GuestPullRequestInfo(PullRequestInfo):
     has_diff_stats: bool = False
 
 
-def _request_public_api(url, **kwargs):
+def _request_public_api(url, api_version=GITHUB_API_VERSION, **kwargs):
     app = settings.SOCIALACCOUNT_PROVIDERS.get('github', {}).get('APP', {})
     client_id = app.get('client_id', '')
     client_secret = app.get('secret', '')
     auth = (client_id, client_secret) if client_id and client_secret and not client_id.startswith('your_') else None
     kwargs.setdefault('headers', {
         'Accept': 'application/vnd.github+json',
-        'X-GitHub-Api-Version': GITHUB_API_VERSION,
+        'X-GitHub-Api-Version': api_version,
         'User-Agent': 'PR-Dashboard-Guest-View',
     })
     kwargs.setdefault('timeout', (3, 8))
@@ -251,13 +254,13 @@ def fetch_guest_dashboard_pull_requests(repositories, page=1, page_size=25):
     return pull_requests, has_next, '; '.join(errors) if errors else None
 
 
-def _cached_public_json(url, cache_key, cache_seconds):
+def _cached_public_json(url, cache_key, cache_seconds, api_version=GITHUB_API_VERSION):
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
 
     try:
-        response = _request_public_api(url)
+        response = _request_public_api(url, api_version=api_version)
     except requests.RequestException:
         cache.set(cache_key, _GUEST_API_UNAVAILABLE, GUEST_ERROR_CACHE_SECONDS)
         return _GUEST_API_UNAVAILABLE
@@ -434,6 +437,52 @@ def _fetch_public_dependency_status(dependency):
     return state if state in {'open', 'closed'} else 'unknown'
 
 
+def _fetch_public_stacks(owner, name):
+    """Map PR numbers of a public repository to the open GitHub stack they belong to."""
+    payload = _cached_public_json(
+        f'{GITHUB_REST_API}/repos/{quote(owner, safe="")}/{quote(name, safe="")}/stacks?per_page=100',
+        f'guest_pr_stacks:{owner.casefold()}/{name.casefold()}',
+        GUEST_PR_CACHE_SECONDS,
+        api_version=GITHUB_STACKS_API_VERSION,
+    )
+    if not isinstance(payload, list):
+        return {}
+
+    stacks = {}
+    for stack in payload:
+        if not isinstance(stack, dict) or not stack.get('open') or not isinstance(stack.get('number'), int):
+            continue
+        members = [
+            member for member in stack.get('pull_requests') or []
+            if isinstance(member, dict) and isinstance(member.get('number'), int)
+        ]
+        layers = []
+        for position, member in enumerate(members, start=1):
+            if member.get('merged_at'):
+                status = 'merged'
+            elif member.get('state') == 'closed':
+                status = 'closed'
+            else:
+                status = 'draft' if member.get('draft') else 'open'
+            layers.append(StackLayer(
+                position=position,
+                number=member['number'],
+                url=f'https://github.com/{owner}/{name}/pull/{member["number"]}',
+                status=status,
+            ))
+        base = stack.get('base')
+        base_ref = str(base.get('ref') or '') if isinstance(base, dict) else ''
+        for layer in layers:
+            stacks[layer.number] = PullRequestStack(
+                number=stack['number'],
+                size=len(layers),
+                position=layer.position,
+                base_ref=base_ref,
+                layers=layers,
+            )
+    return stacks
+
+
 def enrich_guest_pull_requests(pull_requests):
     """Add diff size and CI state to only the PR cards on the current page."""
     if not pull_requests:
@@ -448,9 +497,13 @@ def enrich_guest_pull_requests(pull_requests):
             if dependency.key not in page_prs:
                 dependencies.setdefault(dependency.key, dependency)
 
+    repositories = {(pr.repo_owner, pr.repo_name) for pr in pull_requests}
     dependency_statuses = {}
+    repository_stacks = {}
     with ThreadPoolExecutor(max_workers=min(8, len(pull_requests))) as executor:
         futures = {}
+        for repository in repositories:
+            futures[executor.submit(_fetch_public_stacks, *repository)] = (repository, 'stacks')
         for pr in pull_requests:
             futures[executor.submit(_fetch_public_diff_stats, pr)] = (pr, 'diff')
             futures[executor.submit(_fetch_public_ci_status, pr)] = (pr, 'ci')
@@ -463,12 +516,17 @@ def enrich_guest_pull_requests(pull_requests):
             except Exception:
                 if field == 'dependency':
                     dependency_statuses[item] = 'unknown'
+                elif field == 'stacks':
+                    logger.exception('Guest stack lookup failed for %s/%s', *item)
                 else:
                     logger.exception('Guest PR enrichment failed for %s #%s', item.repo_full_name, item.number)
                 continue
             if field == 'dependency':
                 if result is not None:
                     dependency_statuses[item] = result
+                continue
+            if field == 'stacks':
+                repository_stacks[item] = result
                 continue
             pr = item
             if field == 'diff' and result:
@@ -481,7 +539,13 @@ def enrich_guest_pull_requests(pull_requests):
             elif field == 'ci' and result:
                 pr.ci_status = result
 
+    titles = {(pr.repo_owner, pr.repo_name, pr.number): pr.title for pr in pull_requests}
     for pr in pull_requests:
+        pr.stack = repository_stacks.get((pr.repo_owner, pr.repo_name), {}).get(pr.number)
+        if pr.stack:
+            for layer in pr.stack.layers:
+                layer.title = titles.get((pr.repo_owner, pr.repo_name, layer.number), '')
+            pr.dependencies = without_stack_layers(pr.dependencies, pr.stack, pr.repo_owner, pr.repo_name)
         resolved_dependencies = []
         for dependency in pr.dependencies:
             if dependency.key in page_prs:

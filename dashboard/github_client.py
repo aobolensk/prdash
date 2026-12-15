@@ -79,6 +79,26 @@ PR_GRAPHQL_FIELDS = '''
         id
     }
     headRefName
+    stack {
+        number
+        size
+        baseRefName
+        entries(first: 25) {
+            nodes {
+                position
+                pullRequest {
+                    number
+                    title
+                    url
+                    state
+                    isDraft
+                }
+            }
+        }
+    }
+    stackEntry {
+        position
+    }
     headRepository {
         owner {
             login
@@ -285,6 +305,26 @@ class PullRequestDependency:
 
 
 @dataclass(slots=True)
+class StackLayer:
+    """One pull request of a GitHub stack, position 1 is closest to the base branch."""
+    position: int
+    number: int
+    url: str
+    title: str = ''
+    status: str = 'open'  # 'open', 'draft', 'merged', or 'closed'
+
+
+@dataclass(slots=True)
+class PullRequestStack:
+    """The GitHub stack a pull request belongs to and its position in it."""
+    number: int
+    size: int
+    position: int
+    base_ref: str
+    layers: list[StackLayer] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class IssueInfo:
     """Represents a GitHub issue assigned to the current user."""
     number: int
@@ -336,6 +376,7 @@ class PullRequestInfo:
     is_queued: bool = False
     linked_issues: list[LinkedIssue] = None
     dependencies: list[PullRequestDependency] = None
+    stack: Optional[PullRequestStack] = None
     last_commit_at: Optional[datetime] = None
     # plugin_id -> JSON data from the pr_list.process hook of that plugin
     plugin_annotations: dict[str, Any] = field(default_factory=dict)
@@ -349,6 +390,14 @@ class PullRequestInfo:
     @property
     def repo_full_name(self) -> str:
         return f"{self.repo_owner}/{self.repo_name}"
+
+
+def without_stack_layers(
+    dependencies: list[PullRequestDependency], stack: PullRequestStack, owner: str, name: str,
+) -> list[PullRequestDependency]:
+    """Drop dependencies the stack map already shows, stacks never span repositories."""
+    layer_keys = {(owner.casefold(), name.casefold(), layer.number) for layer in stack.layers}
+    return [dependency for dependency in dependencies if dependency.key not in layer_keys]
 
 
 class GitHubClient:
@@ -1073,6 +1122,40 @@ class GitHubClient:
 
         return dependencies
 
+    @staticmethod
+    def _parse_pull_request_stack(pr_data: dict) -> Optional[PullRequestStack]:
+        """Build the stack map of a PR from its GraphQL stack and stackEntry fields."""
+        stack_data = pr_data.get('stack')
+        entry_data = pr_data.get('stackEntry')
+        if not stack_data or not entry_data:
+            return None
+        if not isinstance(stack_data.get('number'), int) or not isinstance(entry_data.get('position'), int):
+            return None
+
+        layers = []
+        for entry in (stack_data.get('entries') or {}).get('nodes') or []:
+            layer_pr = (entry or {}).get('pullRequest')
+            if not layer_pr or not isinstance(entry.get('position'), int) or not layer_pr.get('number'):
+                continue
+            state = (layer_pr.get('state') or '').lower()
+            if state == 'open' and layer_pr.get('isDraft'):
+                state = 'draft'
+            layers.append(StackLayer(
+                position=entry['position'],
+                number=layer_pr['number'],
+                url=layer_pr.get('url') or '',
+                title=layer_pr.get('title') or '',
+                status=state if state in {'open', 'draft', 'merged', 'closed'} else 'open',
+            ))
+        layers.sort(key=lambda layer: layer.position)
+        return PullRequestStack(
+            number=stack_data['number'],
+            size=stack_data.get('size') or len(layers),
+            position=entry_data['position'],
+            base_ref=stack_data.get('baseRefName') or '',
+            layers=layers,
+        )
+
     def _attach_dependency_statuses(self, prs: list[PullRequestInfo]) -> None:
         """Resolve referenced PRs in bounded GraphQL batches and omit issue references."""
         dependencies = {}
@@ -1526,9 +1609,12 @@ class GitHubClient:
                 for issue in pr_data.get('closingIssuesReferences', {}).get('nodes', [])
                 if issue
             ]
+            stack = self._parse_pull_request_stack(pr_data)
             dependencies = self._parse_pull_request_dependencies(
                 pr_data.get('body'), owner, name,
             )
+            if stack:
+                dependencies = without_stack_layers(dependencies, stack, owner, name)
             return PullRequestInfo(
                 number=pr_data['number'],
                 title=pr_data['title'],
@@ -1555,6 +1641,7 @@ class GitHubClient:
                 is_queued=is_queued,
                 linked_issues=linked_issues,
                 dependencies=dependencies,
+                stack=stack,
                 last_commit_at=last_commit_at,
             )
         except Exception:

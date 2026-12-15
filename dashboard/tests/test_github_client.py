@@ -1234,3 +1234,102 @@ class GitHubClientPRUnreadTests(TestCase):
         unread = GitHubClient(user=None).pull_requests_with_other_activity([entry], 'me')
 
         self.assertEqual(unread, set())
+
+
+class GitHubClientStackTests(TestCase):
+
+    def _pr_data(self, body=''):
+        def layer(position, number, state='OPEN', draft=False):
+            return {'position': position, 'pullRequest': {
+                'number': number, 'title': f'Layer {number}', 'url': f'https://github.com/org/a/pull/{number}',
+                'state': state, 'isDraft': draft,
+            }}
+        return {
+            'number': 11,
+            'title': 'Middle',
+            'body': body,
+            'url': 'https://github.com/org/a/pull/11',
+            'author': {'login': 'someone', 'avatarUrl': ''},
+            'createdAt': '2024-01-01T00:00:00Z',
+            'updatedAt': '2024-01-03T00:00:00Z',
+            'stack': {'number': 3, 'size': 3, 'baseRefName': 'main', 'entries': {'nodes': [
+                layer(3, 12, draft=True), layer(1, 10, state='MERGED'), layer(2, 11),
+            ]}},
+            'stackEntry': {'position': 2},
+            'reviews': {'nodes': []},
+            'comments': {'totalCount': 0},
+            'reviewThreads': {'totalCount': 0},
+        }
+
+    def test_stack_layers_are_ordered_from_the_base_with_statuses(self):
+        pr = GitHubClient(user=None)._parse_pr_from_graphql(self._pr_data(), 'org', 'a')
+
+        self.assertEqual((pr.stack.number, pr.stack.size, pr.stack.position, pr.stack.base_ref), (3, 3, 2, 'main'))
+        self.assertEqual(
+            [(layer.number, layer.status) for layer in pr.stack.layers],
+            [(10, 'merged'), (11, 'open'), (12, 'draft')],
+        )
+
+    def test_pr_outside_a_stack_has_no_stack(self):
+        pr_data = self._pr_data()
+        pr_data['stack'] = pr_data['stackEntry'] = None
+
+        pr = GitHubClient(user=None)._parse_pr_from_graphql(pr_data, 'org', 'a')
+
+        self.assertIsNone(pr.stack)
+
+    def test_dependencies_on_stack_layers_are_dropped(self):
+        pr = GitHubClient(user=None)._parse_pr_from_graphql(
+            self._pr_data('Depends on #10 and other/repo#10 and #42'), 'org', 'a',
+        )
+
+        self.assertEqual(
+            [(dependency.repo_full_name, dependency.number) for dependency in pr.dependencies],
+            [('other/repo', 10), ('org/a', 42)],
+        )
+
+    def test_card_shows_stack_map_with_current_layer(self):
+        from django.template.loader import render_to_string
+
+        pr = GitHubClient(user=None)._parse_pr_from_graphql(self._pr_data(), 'org', 'a')
+        html = render_to_string('dashboard/partials/_pr_stack.html', {'stack': pr.stack})
+
+        self.assertIn('layer 2 of 3', html)
+        self.assertIn('<span class="pr-stack-position">(2/3)</span>', html)
+        self.assertIn('class="pr-stack-layer pr-stack-layer-merged"', html)
+        self.assertIn('<span class="pr-stack-layer pr-stack-layer-current" aria-current="true">#11</span>', html)
+        self.assertIn('href="https://github.com/org/a/pull/12"', html)
+        self.assertNotIn('href="https://github.com/org/a/pull/11"', html)
+
+    def test_stack_survives_plugin_hook_round_trip(self):
+        from dashboard.plugin_manager import PR_LIST_PROCESS_HOOK, PluginManager
+
+        pr = GitHubClient(user=None)._parse_pr_from_graphql(self._pr_data(), 'org', 'a')
+        payload = PluginManager._hook_value_to_json(PR_LIST_PROCESS_HOOK, [pr])
+
+        restored = PluginManager._hook_value_from_json(PR_LIST_PROCESS_HOOK, payload)
+
+        self.assertEqual(restored[0].stack, pr.stack)
+
+
+class GuestStackTests(TestCase):
+
+    def test_public_stacks_map_each_member_to_its_position(self):
+        from dashboard import guest_service
+
+        payload = [
+            {'number': 5, 'open': True, 'base': {'ref': 'main'}, 'pull_requests': [
+                {'number': 20, 'state': 'closed', 'draft': False, 'merged_at': '2026-11-01T00:00:00Z'},
+                {'number': 21, 'state': 'open', 'draft': True, 'merged_at': None},
+            ]},
+            {'number': 4, 'open': False, 'base': {'ref': 'main'}, 'pull_requests': [
+                {'number': 30, 'state': 'closed', 'draft': False, 'merged_at': None},
+            ]},
+        ]
+        with patch.object(guest_service, '_cached_public_json', return_value=payload) as fetch:
+            stacks = guest_service._fetch_public_stacks('org', 'a')
+
+        self.assertEqual(fetch.call_args.kwargs['api_version'], guest_service.GITHUB_STACKS_API_VERSION)
+        self.assertEqual(sorted(stacks), [20, 21])
+        self.assertEqual((stacks[21].number, stacks[21].position, stacks[21].size), (5, 2, 2))
+        self.assertEqual([layer.status for layer in stacks[21].layers], ['merged', 'draft'])

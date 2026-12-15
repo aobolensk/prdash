@@ -1208,7 +1208,10 @@ class PluginManager:
         if name == PR_LIST_QUERY_HOOK:
             return PullRequestQuery(**value)
         if name == PR_LIST_PROCESS_HOOK:
-            from .github_client import CIStatus, LinkedIssue, PullRequestInfo, ReviewStatus
+            from .github_client import (
+                CIStatus, LinkedIssue, PullRequestDependency, PullRequestInfo, PullRequestStack, ReviewStatus,
+                StackLayer,
+            )
 
             def _build(item):
                 item = dict(item)
@@ -1217,6 +1220,13 @@ class PluginManager:
                 item['linked_issues'] = [
                     LinkedIssue(**linked) for linked in item.get('linked_issues', [])
                 ]
+                item['dependencies'] = [
+                    PullRequestDependency(**dependency) for dependency in item.get('dependencies') or []
+                ]
+                if item.get('stack'):
+                    stack = dict(item['stack'])
+                    stack['layers'] = [StackLayer(**layer) for layer in stack.get('layers', [])]
+                    item['stack'] = PullRequestStack(**stack)
                 return PullRequestInfo(**item)
 
             return [_build(item) for item in value]

@@ -98,8 +98,9 @@
                     <span class="pr-conflicts">&#9888; Conflicts</span>
                 {% endif %}
                 {% if not guest_mode %}{% plugin_slot 'pr_card.badges' pr=pr %}{% endif %}
-                {% if pr.linked_issues or pr.dependencies or pr.branch_name %}
+                {% if pr.stack or pr.linked_issues or pr.dependencies or pr.branch_name %}
                     <span class="pr-branch-group">
+                        {% if pr.stack %}{% include 'dashboard/partials/_pr_stack.html' with stack=pr.stack %}{% endif %}
                         {% if pr.linked_issues %}
                             <span class="pr-linked-issues">
                                 <svg class="pr-issue-icon" width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
