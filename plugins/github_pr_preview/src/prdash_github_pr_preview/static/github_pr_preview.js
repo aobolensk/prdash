@@ -21,11 +21,50 @@
         });
     }
 
-    function loadPreview(content, url) {
+    const PREFETCH_DELAY_MS = 100;
+    const PREFETCH_MAX_AGE_MS = 30000;
+    const prefetched = new Map();
+    let prefetchTimer = null;
+
+    function fetchPreview(url) {
+        return fetch(url, {credentials: 'same-origin'}).then(function(response) { return response.text(); });
+    }
+
+    function prefetch(url) {
+        if (prefetched.has(url)) return;
+        const promise = fetchPreview(url);
+        const forget = function() { if (prefetched.get(url) === promise) prefetched.delete(url); };
+        promise.catch(forget);
+        setTimeout(forget, PREFETCH_MAX_AGE_MS);
+        prefetched.set(url, promise);
+    }
+
+    function takePrefetched(url) {
+        const promise = prefetched.get(url);
+        prefetched.delete(url);
+        return promise || fetchPreview(url);
+    }
+
+    function schedulePrefetch(event) {
+        const openLink = event.target.closest && event.target.closest('.github-pr-preview-open');
+        if (!openLink) return;
+        clearTimeout(prefetchTimer);
+        prefetchTimer = setTimeout(function() { prefetch(openLink.href); }, PREFETCH_DELAY_MS);
+    }
+
+    function cancelPrefetch(event) {
+        if (event.target.closest && event.target.closest('.github-pr-preview-open')) clearTimeout(prefetchTimer);
+    }
+
+    document.addEventListener('pointerover', schedulePrefetch);
+    document.addEventListener('focusin', schedulePrefetch);
+    document.addEventListener('pointerout', cancelPrefetch);
+    document.addEventListener('focusout', cancelPrefetch);
+
+    function loadPreview(content, url, fresh) {
         content.dataset.previewUrl = url;
         content.textContent = 'Loading diff...';
-        fetch(url, {credentials: 'same-origin'})
-            .then(function(response) { return response.text(); })
+        (fresh ? fetchPreview(url) : takePrefetched(url))
             .then(function(html) { content.innerHTML = html; formatDates(content); window.htmx.process(content); })
             .catch(function() { content.textContent = 'Could not load the pull request diff.'; });
     }
@@ -35,6 +74,7 @@
         if (openLink) {
             if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
+            clearTimeout(prefetchTimer);
             const element = dialog();
             loadPreview(element.querySelector('.github-pr-preview-content'), openLink.href);
             element.showModal();
@@ -83,7 +123,7 @@
         if (content && !element.open) return;
         if (!window.confirm(event.detail.message)) return;
         if (content) {
-            loadPreview(content, content.dataset.previewUrl);
+            loadPreview(content, content.dataset.previewUrl, true);
         } else {
             window.location.reload();
         }
