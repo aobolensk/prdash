@@ -12,7 +12,7 @@
 {% block content %}
 <div class="dashboard-layout"
      id="dashboard-layout"
-     data-current-tab="{% if active_tab == 'issues' %}issues{% elif active_tab == 'review_requests' %}review_requests{% elif active_tab == 'assigned' %}assigned{% elif active_tab == 'merged' %}merged{% elif active_tab == 'author' %}author_prs{% elif active_tab == 'author_merged' %}author_merged{% elif plugin_page %}{{ active_tab }}{% else %}my_prs{% endif %}"
+     data-current-tab="{% if active_tab == 'issues' %}issues{% elif active_tab == 'review_requests' %}review_requests{% elif active_tab == 'assigned' %}assigned{% elif active_tab == 'merged' %}merged{% elif active_tab == 'author' %}author_prs{% elif active_tab == 'author_merged' %}author_merged{% elif plugin_page or plugin_panel %}{{ active_tab }}{% else %}my_prs{% endif %}"
      data-current-issue-state="{{ issue_state|default:'open' }}"
      data-current-repo="{% if current_repo %}{{ current_repo.owner }}/{{ current_repo.name }}{% endif %}">
     <aside class="sidebar">
@@ -87,6 +87,20 @@
                 <span class="sidebar-label">{{ page.title }}</span>
             </a>
             {% endfor %}
+            {% for panel in plugin_panels %}
+            {% url 'dashboard:plugin_panel' panel.plugin_id panel.name as panel_url %}
+            <a href="{{ panel_url }}"
+               class="sidebar-link {% if active_tab == panel.tab %}active{% endif %}"
+               data-tab="{{ panel.tab }}"
+               data-url-all="{{ panel_url }}"
+               hx-get="{{ panel_url }}"
+               hx-target="#pr-content"
+               hx-swap="innerHTML"
+               hx-push-url="true">
+                <svg class="sidebar-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+                <span class="sidebar-label">{{ panel.title }}</span>
+            </a>
+            {% endfor %}
         </div>
 
         <div class="sidebar-section sidebar-repos-section">
@@ -153,7 +167,9 @@
             </button>
         </div>
         <div id="pr-content">
-            {% if issue_page %}
+            {% if plugin_panel %}
+                {{ plugin_panel_html }}
+            {% elif issue_page %}
                 {% include 'dashboard/partials/_issue_content.html' %}
             {% else %}
                 {% include 'dashboard/partials/_pr_content.html' %}

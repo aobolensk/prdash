@@ -1646,8 +1646,8 @@ _PAGE_PLUGIN_SOURCE = '''
 from page_helpers import rank_of
 
 from prdash.plugin_api import (
-    PLUGIN_API_VERSION, PR_LIST_PROCESS_HOOK, PluginMetadata, PluginPrListPage, TemplateResource,
-    UIContribution,
+    PLUGIN_API_VERSION, PR_LIST_PROCESS_HOOK, PluginMetadata, PluginPrListPage, PluginSidebarPanel,
+    TemplateResource, UIContribution,
 )
 
 
@@ -1658,6 +1658,7 @@ class PagePlugin:
 
     def initialize(self, registrar):
         registrar.register_pr_list_page(PluginPrListPage(name='triage', title='Triage'))
+        registrar.register_sidebar_panel(PluginSidebarPanel(name='notes', title='Notes', route='notes'))
         registrar.register_hook(PR_LIST_PROCESS_HOOK, self.process)
         registrar.register_ui(UIContribution(
             slot='example', template=TemplateResource('page_assets', 'badge.html'),
@@ -1740,6 +1741,19 @@ class PluginPrListPageTests(TestCase):
         self.assertEqual(self.manager.pr_list_page(self.user, 'page-plugin', 'triage'), page)
         self.assertIsNone(self.manager.pr_list_page(self.user, 'page-plugin', 'missing'))
 
+    def test_panels_are_listed_only_for_users_with_the_plugin_enabled(self):
+        self.assertEqual(self.manager.sidebar_panels(self.user), [])
+
+        self.manager.configure_user(self.user, {'page-helpers', 'page-plugin'})
+
+        panel = {
+            'plugin_id': 'page-plugin', 'name': 'notes', 'title': 'Notes', 'route': 'notes',
+            'tab': 'plugin:page-plugin:notes',
+        }
+        self.assertEqual(self.manager.sidebar_panels(self.user), [panel])
+        self.assertEqual(self.manager.sidebar_panel(self.user, 'page-plugin', 'notes'), panel)
+        self.assertIsNone(self.manager.sidebar_panel(self.user, 'page-plugin', 'triage'))
+
     def test_process_hook_annotations_are_scoped_to_the_calling_plugin(self):
         self.manager.configure_user(self.user, {'page-helpers', 'page-plugin'})
         context = PullRequestListContext(request=None, active_tab='plugin:page-plugin:triage', current_username=None)
@@ -1798,6 +1812,25 @@ class PluginPrListPageTests(TestCase):
         ):
             with self.assertRaises(ValueError):
                 registrar.register_pr_list_page(page)
+
+    def test_invalid_panels_are_rejected_at_registration(self):
+        from prdash.plugin_api import PluginPrListPage, PluginSidebarPanel
+
+        registrar = _WorkerRegistrar(MagicMock(), _Registration(), {})
+        registrar.register_pr_list_page(PluginPrListPage(name='triage', title='Triage'))
+        registrar.register_sidebar_panel(PluginSidebarPanel(name='notes', title='Notes', route='notes'))
+
+        for panel in (
+            PluginSidebarPanel(name='Bad Name', title='Bad', route='bad'),
+            PluginSidebarPanel(name='untitled', title='', route='untitled'),
+            PluginSidebarPanel(name='routeless', title='Routeless', route=''),
+            PluginSidebarPanel(name='notes', title='Again', route='notes'),
+            PluginSidebarPanel(name='triage', title='Triage', route='triage'),
+        ):
+            with self.assertRaises(ValueError):
+                registrar.register_sidebar_panel(panel)
+        with self.assertRaises(ValueError):
+            registrar.register_pr_list_page(PluginPrListPage(name='notes', title='Notes'))
 
     def test_manifest_dependencies_must_be_plugin_ids(self):
         with self.assertRaises(ValueError):

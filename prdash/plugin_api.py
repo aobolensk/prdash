@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
-PLUGIN_API_VERSION = '3.1'
+PLUGIN_API_VERSION = '3.2'
 GITHUB_API_VERSION = '2022-11-28'
 
 PERMISSION_GITHUB_TOKEN = 'github.token'
@@ -89,6 +89,18 @@ class PluginPrListPage:
     title: str
     source: str = PR_SOURCE_OPEN_ALL
     fetch_on_demand: bool = False
+
+
+@dataclass(frozen=True)
+class PluginSidebarPanel:
+    """A sidebar view at /prs/_panels/<plugin_id>/<name>/ with active_tab 'plugin:<plugin_id>:<name>'.
+
+    The dashboard layout shows the HTML of the plugin route `route` in place of a PR list.
+    """
+
+    name: str
+    title: str
+    route: str
 
 
 @dataclass(frozen=True)
@@ -223,6 +235,9 @@ class PluginRegistrar(Protocol):
         ...
 
     def register_pr_list_page(self, page: PluginPrListPage) -> None:
+        ...
+
+    def register_sidebar_panel(self, panel: PluginSidebarPanel) -> None:
         ...
 
     def call_service(self, user_id: int, plugin_id: str, name: str, args: Mapping[str, Any]) -> Any:

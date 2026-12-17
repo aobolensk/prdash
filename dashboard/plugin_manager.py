@@ -1327,6 +1327,26 @@ class PluginManager:
                 return page
         return None
 
+    def sidebar_panels(self, user, request=None):
+        _, _, active_workers = self._activate_user_plugins(user, request)
+        return [
+            {
+                'plugin_id': plugin_id,
+                'name': panel['name'],
+                'title': panel['title'],
+                'route': panel['route'],
+                'tab': f'plugin:{plugin_id}:{panel["name"]}',
+            }
+            for plugin_id, worker in sorted(active_workers.items())
+            for panel in worker.manifest.get('sidebar_panels', ())
+        ]
+
+    def sidebar_panel(self, user, plugin_id, name, request=None):
+        for panel in self.sidebar_panels(user, request):
+            if panel['plugin_id'] == plugin_id and panel['name'] == name:
+                return panel
+        return None
+
     def render_slot(self, slot, template_context, only_plugin_id=None, **extra_context):
         """Render enabled UI contributions for one template slot, optionally from a single plugin."""
         request = template_context.get('request')

@@ -42,6 +42,7 @@ urlpatterns = [
     path('prs/_plugins/<slug:plugin_id>/<slug:name>/', views.plugin_pr_list, name='plugin_pr_list'),
     path('prs/_plugins/<slug:plugin_id>/<slug:name>/fetch/', views.plugin_pr_list_fetch,
          name='plugin_pr_list_fetch'),
+    path('prs/_panels/<slug:plugin_id>/<slug:name>/', views.plugin_panel, name='plugin_panel'),
     path('prs/<str:owner>/<str:repo>/', views.repo_pr_list, name='repo_pr_list'),
     path('prs/<str:owner>/<str:repo>/merged/', views.repo_merged_pr_list, name='repo_merged_pr_list'),
     path('prs/<str:owner>/<str:repo>/review-requests/',

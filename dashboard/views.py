@@ -13,6 +13,7 @@ from django.utils.cache import add_never_cache_headers, patch_vary_headers
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.utils.http import http_date
+from django.utils.safestring import mark_safe
 from django.views.static import was_modified_since
 from dataclasses import asdict
 from datetime import timedelta
@@ -461,6 +462,7 @@ def _pr_list_page_title(active_tab, plugin_page, current_repo):
 
 def _render_pr_list_page(request, context, *, user_prefs):
     context['plugin_pages'] = plugin_manager.pr_list_pages(request.user, request)
+    context['plugin_panels'] = plugin_manager.sidebar_panels(request.user, request)
     context['show_pr_suggestions'] = user_prefs.show_pr_suggestions
     response = render(request, 'dashboard/pr_list.html', context)
     add_never_cache_headers(response)
@@ -1018,6 +1020,34 @@ def plugin_pr_list(request, plugin_id, name):
         post_filter=_exclude_own_prs,
         plugin_page=page,
     )
+
+
+@login_required
+@require_GET
+def plugin_panel(request, plugin_id, name):
+    """Show the HTML of a plugin sidebar panel route in place of a PR list."""
+    panel = plugin_manager.sidebar_panel(request.user, plugin_id, name, request)
+    if panel is None:
+        raise Http404
+    response = plugin_manager.dispatch(request, plugin_id, panel['route'])
+    if response.status_code != 200 or not response.get('Content-Type', '').startswith('text/html'):
+        return response
+    page_title = f'{panel["title"]} - PR Dashboard'
+    if request.headers.get('HX-Request') == 'true':
+        patch_vary_headers(response, ['HX-Request'])
+        response['HX-Trigger'] = json.dumps({'tabChanged': panel['tab'], 'pageTitle': page_title, 'repoChanged': ''})
+        return response
+    profile = request.repository_profile
+    context = {
+        'repos': TrackedRepository.objects.filter(user=request.user, profile=profile),
+        'current_repo': None,
+        'active_tab': panel['tab'],
+        'plugin_panel': panel,
+        'plugin_panel_html': mark_safe(response.content.decode(response.charset)),
+        'pr_counts': _cached_pr_counts(request.user, profile),
+        'page_title': page_title,
+    }
+    return _render_pr_list_page(request, context, user_prefs=_get_user_preferences(request.user))
 
 
 def _pr_fetch_key(user, profile, page, query_cache_vary):

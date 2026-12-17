@@ -908,6 +908,67 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
     test_unknown_page_returns_404 = None
 
 
+class PluginSidebarPanelViewTests(TestCase):
+
+    PANEL = {
+        'plugin_id': 'panel-plugin', 'name': 'notes', 'title': 'Notes', 'route': 'notes',
+        'tab': 'plugin:panel-plugin:notes',
+    }
+
+    def setUp(self):
+        self.client = Client()
+        self.user = User.objects.create_user(username='testuser', password='testpass')
+        self.client.login(username='testuser', password='testpass')
+        cache.clear()
+        for name, value in (('sidebar_panels', [self.PANEL]), ('sidebar_panel', self.PANEL)):
+            patcher = patch(f'dashboard.views.plugin_manager.{name}', return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.url = reverse('dashboard:plugin_panel', args=['panel-plugin', 'notes'])
+
+    @patch('dashboard.views.plugin_manager.dispatch')
+    def test_full_page_shows_the_route_html_in_the_dashboard_layout(self, dispatch):
+        from django.http import HttpResponse
+        dispatch.return_value = HttpResponse('<p id="panel-body">Hello &amp; welcome</p>')
+
+        response = self.client.get(self.url)
+
+        dispatch.assert_called_once_with(response.wsgi_request, 'panel-plugin', 'notes')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, '<div id="pr-content">')
+        self.assertContains(response, '<p id="panel-body">Hello &amp; welcome</p>', html=True)
+        self.assertContains(response, 'data-current-tab="plugin:panel-plugin:notes"')
+        self.assertContains(response, 'data-tab="plugin:panel-plugin:notes"')
+        self.assertContains(response, f'hx-get="{self.url}"')
+        self.assertContains(response, '<title>Notes - PR Dashboard')
+
+    @patch('dashboard.views.plugin_manager.dispatch')
+    def test_htmx_request_gets_only_the_route_html(self, dispatch):
+        from django.http import HttpResponse
+        dispatch.return_value = HttpResponse('<p>Panel</p>')
+
+        response = self.client.get(self.url, HTTP_HX_REQUEST='true')
+
+        self.assertEqual(response.content, b'<p>Panel</p>')
+        self.assertEqual(json.loads(response['HX-Trigger']), {
+            'tabChanged': 'plugin:panel-plugin:notes', 'pageTitle': 'Notes - PR Dashboard', 'repoChanged': '',
+        })
+
+    @patch('dashboard.views.plugin_manager.dispatch')
+    def test_non_html_route_response_is_returned_as_is(self, dispatch):
+        from django.http import HttpResponseServerError, JsonResponse
+        for route_response in (JsonResponse({'ok': True}), HttpResponseServerError('')):
+            dispatch.return_value = route_response
+
+            self.assertIs(self.client.get(self.url), route_response)
+
+    def test_unknown_panel_returns_404(self):
+        with patch('dashboard.views.plugin_manager.sidebar_panel', return_value=None):
+            response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 404)
+
+
 class PluginAssetCachingTests(TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

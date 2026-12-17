@@ -14,7 +14,7 @@ over a JSON protocol on standard input and output.
 - `PluginUserSecret` stores plugin-owned, per-user secret strings encrypted at rest.
 - `plugins/` contains the reference implementations. It is not core code.
 
-The current API version is `3.1`. A plugin API with the same major version is
+The current API version is `3.2`. A plugin API with the same major version is
 compatible. A future incompatible contract will use a new major version.
 
 ## Lifecycle
@@ -53,6 +53,9 @@ Plugins register through the scoped registrar passed to `initialize`:
   A `fetch_on_demand` page renders a cached snapshot and only fetches when the
   user asks, in a host background thread whose progress the page polls at
   `/prs/_plugins/<plugin-id>/<name>/fetch/`.
+- Sidebar panels add a sidebar view at `/prs/_panels/<plugin-id>/<name>/` that
+  shows the HTML of a plugin route in place of a PR list, with active tab
+  `plugin:<plugin-id>:<name>`.
 - A `pr_list.process` hook may attach JSON data to a PR under
   `plugin_annotations[<plugin-id>]`. The host keeps only the calling plugin key.
   Annotations are part of the PR render hash, so a changed annotation re-renders

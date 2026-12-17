@@ -40,6 +40,7 @@ class _Registration:
     routes: dict = field(default_factory=dict)
     services: dict = field(default_factory=dict)
     pages: dict = field(default_factory=dict)
+    panels: dict = field(default_factory=dict)
 
 
 class _Connection:
@@ -123,9 +124,16 @@ class _WorkerRegistrar:
             raise ValueError('Plugin PR list pages require a slug name and a title')
         if page.source not in PR_LIST_PAGE_SOURCES:
             raise ValueError(f'Unknown PR list page source: {page.source!r}')
-        if page.name in self._registration.pages:
+        if page.name in self._registration.pages or page.name in self._registration.panels:
             raise ValueError(f'Duplicate PR list page: {page.name}')
         self._registration.pages[page.name] = page
+
+    def register_sidebar_panel(self, panel):
+        if not _PAGE_NAME_PATTERN.fullmatch(panel.name or '') or not panel.title or not panel.route:
+            raise ValueError('Plugin sidebar panels require a slug name, a title, and a route')
+        if panel.name in self._registration.pages or panel.name in self._registration.panels:
+            raise ValueError(f'Duplicate sidebar panel: {panel.name}')
+        self._registration.panels[panel.name] = panel
 
     def call_service(self, user_id, plugin_id, name, args):
         result = self._user_callback('call_service', {
@@ -286,6 +294,10 @@ def _describe(plugin, registration):
             {'name': page.name, 'title': page.title, 'source': page.source,
              'fetch_on_demand': bool(page.fetch_on_demand)}
             for page in registration.pages.values()
+        ],
+        'sidebar_panels': [
+            {'name': panel.name, 'title': panel.title, 'route': panel.route}
+            for panel in registration.panels.values()
         ],
         'ui': ui,
     }

@@ -2,7 +2,7 @@
 
 A plugin is a Python object with metadata, `initialize`, and `shutdown`, loaded
 inside its own worker subprocess from a local source manifest or an installed
-wheel entry point. Set `PluginMetadata.api_version` to `3.1`. For source plugins,
+wheel entry point. Set `PluginMetadata.api_version` to `3.2`. For source plugins,
 set the manifest `api_version` to the same value.
 
 ## Minimal plugin
@@ -93,7 +93,7 @@ my-plugin/
   "id": "example",
   "name": "Example",
   "version": "1.0.0",
-  "api_version": "3.1",
+  "api_version": "3.2",
   "permissions": ["github.token"],
   "description": "Small example plugin.",
   "entrypoint": "my_prdash_plugin.plugin:plugin",
@@ -284,6 +284,25 @@ def process(prs, context, config):
 Card slot templates, such as `pr_card.badges`, read it as `plugin_annotation`.
 PRs also carry `last_commit_at` and `review_status.last_reviewed_at`, a mapping
 from reviewer login to the time of their latest review of any state.
+
+## Sidebar panels
+
+A plugin can add a sidebar view that is not a PR list, such as a tool or a
+notes pane:
+
+```python
+from prdash.plugin_api import PluginSidebarPanel
+
+registrar.register_route('notes', self.notes)
+registrar.register_sidebar_panel(PluginSidebarPanel(name='notes', title='Notes', route='notes'))
+```
+
+The panel is served at `/prs/_panels/<plugin-id>/notes/` and shows the HTML of
+the `notes` route, called with `GET`, in place of the PR list. The route
+returns a `PluginTemplateResponse` with a fragment, not a full page, and any
+other response is returned as is. The fragment is swapped in by HTMX, so its
+scripts run on every load and must not depend on `DOMContentLoaded`. The Tabs
+plugin keeps an open panel live while another tab is shown.
 
 ## Permissions
 
