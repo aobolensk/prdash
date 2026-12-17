@@ -191,6 +191,23 @@ class GitHubClientCIStatusTests(TestCase):
         self.assertEqual(ci_status.state, 'success')
         self.assertTrue(ci_status.checks_hidden)
 
+    def test_card_links_to_checks_when_all_are_hidden(self):
+        from django.template.loader import render_to_string
+
+        ci_status = self._client()._parse_ci_status_from_graphql(
+            self._pr_data('SUCCESS', {'totalCount': 2, 'nodes': [None, None]})
+        )
+        now = timezone.now()
+        pr = PullRequestInfo(
+            number=1, title='PR', url='https://github.com/o/r/pull/1', repo_owner='o', repo_name='r',
+            author='a', author_avatar='', created_at=now, updated_at=now, labels=[], ci_status=ci_status,
+            review_status=ReviewStatus(state='not_reviewed'), draft=False, additions=1, deletions=1,
+        )
+        html = render_to_string('dashboard/partials/_pr_card.html', {'pr': pr, 'guest_mode': True})
+
+        self.assertEqual((ci_status.state, ci_status.passed_count, ci_status.total_count), ('success', 0, 2))
+        self.assertIn('<a href="https://github.com/o/r/pull/1/checks"', html)
+
     def test_hidden_check_error_matches_only_check_nodes(self):
         rollup_path = ['commits', 'nodes', 0, 'commit', 'statusCheckRollup', 'contexts', 'nodes', 2]
         suite_path = ['commits', 'nodes', 0, 'commit', 'checkSuites', 'nodes', 3]

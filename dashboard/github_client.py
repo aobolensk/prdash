@@ -1738,13 +1738,6 @@ class GitHubClient:
                 'SUCCESS': 'success',
             }.get(rollup.get('state'))
 
-            if total_count == 0:
-                return CIStatus(
-                    state=rollup_state or 'unknown',
-                    pending_approval=pending_approval,
-                    checks_hidden=checks_hidden,
-                )
-
             if truncated and rollup_state:
                 return CIStatus(
                     state=rollup_state,
@@ -1753,6 +1746,13 @@ class GitHubClient:
                         if c.get('conclusion') == 'SUCCESS' or c.get('state') == 'SUCCESS'
                     ),
                     total_count=contexts_data.get('totalCount', total_count),
+                    pending_approval=pending_approval,
+                    checks_hidden=checks_hidden,
+                )
+
+            if total_count == 0:
+                return CIStatus(
+                    state=rollup_state or 'unknown',
                     pending_approval=pending_approval,
                     checks_hidden=checks_hidden,
                 )
