@@ -94,6 +94,33 @@
         return label ? label.textContent.trim() : id;
     }
 
+    // A plugin sidebar panel keeps its live content while hidden, so form state and running scripts survive.
+    function isPanelTab(tab) {
+        return /^\/prs\/_panels\//.test(tab.url || '');
+    }
+
+    function hasContent(tab) {
+        if (isPanelTab(tab)) return Boolean(tab.nodes);
+        return tab.html !== null && tab.html !== undefined;
+    }
+
+    function stashPanel(tab) {
+        const list = content();
+        if (!tab || !list || !isPanelTab(tab)) return;
+        tab.nodes = document.createDocumentFragment();
+        tab.nodes.append(...list.childNodes);
+    }
+
+    function showContent(list, tab) {
+        if (!isPanelTab(tab)) {
+            restoreContent(list, tab.html);
+            return;
+        }
+        restoreContent(list, '');
+        list.appendChild(tab.nodes);
+        tab.nodes = null;
+    }
+
     function shortLabelFor(id) {
         return tabShortLabels[id] || 'P';
     }
@@ -130,7 +157,7 @@
     function groupForUrl(url) {
         const path = url.split('?')[0];
         if (/^\/issues(?:\/|$)/.test(path)) return 'issues';
-        const pluginPage = path.match(/\/prs\/_plugins\/([^/]+)\/([^/]+)(?:\/|$)/);
+        const pluginPage = path.match(/\/prs\/_(?:plugins|panels)\/([^/]+)\/([^/]+)(?:\/|$)/);
         if (pluginPage) return 'plugin:' + pluginPage[1] + ':' + pluginPage[2];
         if (/\/prs\/by-author(?:\/|$)/.test(path)) return 'author_prs';
         if (/\/review-requests(?:\/|$)/.test(path)) return 'review_requests';
@@ -160,7 +187,7 @@
         const list = content();
         if (tab === activeTab && layout && list) {
             tab.url = currentUrl();
-            if (!tab.pendingRender) tab.html = contentHtml(list);
+            if (!tab.pendingRender && !isPanelTab(tab)) tab.html = contentHtml(list);
             tab.currentTab = layout.dataset.currentTab || defaultTabForGroup(tab.id);
             tab.currentRepo = layout.dataset.currentRepo || '';
             tab.title = document.title;
@@ -281,7 +308,7 @@
     }
 
     async function refreshTabInBackground(tab, force) {
-        if (!tab || tab.refreshing || (!force && tab === activeTab)) return;
+        if (!tab || tab.refreshing || isPanelTab(tab) || (!force && tab === activeTab)) return;
         tab.refreshing = true;
         const needsInitialContent = !tab.html;
         if (needsInitialContent) {
@@ -440,7 +467,10 @@
         const previousTab = activeTab;
         if (!fromHistory) captureActive();
         abortRequests();
-        if (previousTab && previousTab !== tab) scheduleBackgroundRefresh(previousTab);
+        if (previousTab && previousTab !== tab) {
+            stashPanel(previousTab);
+            scheduleBackgroundRefresh(previousTab);
+        }
         const source = document.createElement('a');
         source.setAttribute('hx-push-url', 'false');
         source.href = url;
@@ -450,6 +480,7 @@
         syntheticSources.add(source);
         tab.url = url;
         tab.html = null;
+        tab.nodes = null;
         tab.pendingRender = true;
         tab.currentTab = tabForUrl(tab.id, url);
         tab.currentRepo = repoForUrl(tab.id, url);
@@ -475,10 +506,13 @@
         const previousTab = activeTab;
         captureActive();
         abortRequests();
-        if (previousTab) scheduleBackgroundRefresh(previousTab);
-        if (tab.html === null || tab.html === undefined) {
+        if (!hasContent(tab)) {
             requestTab(tab, tab.url);
             return;
+        }
+        if (previousTab) {
+            stashPanel(previousTab);
+            scheduleBackgroundRefresh(previousTab);
         }
         activeTab = tab;
         updateSidebarSelection();
@@ -487,7 +521,7 @@
         const list = content();
         setSearchState(tab.search);
         document.title = tab.title || (labelFor(tab.id) + ' - PR Dashboard');
-        restoreContent(list, tab.html);
+        showContent(list, tab);
         if (tab.scrollTop !== undefined) {
             const main = document.querySelector('.main-content');
             if (main) main.scrollTop = tab.scrollTop;
@@ -796,19 +830,22 @@
     });
 
     function activateFromHistory(tab, url) {
-        if (tab.url !== url || tab.html === null || tab.html === undefined) {
+        if (tab.url !== url || !hasContent(tab)) {
             requestTab(tab, url, true);
             return;
         }
         const previousTab = activeTab;
         abortRequests();
-        if (previousTab && previousTab !== tab) scheduleBackgroundRefresh(previousTab);
+        if (previousTab && previousTab !== tab) {
+            stashPanel(previousTab);
+            scheduleBackgroundRefresh(previousTab);
+        }
         activeTab = tab;
         updateSidebarSelection();
         setSearchState(tab.search);
         document.title = tab.title || (labelFor(tab.id) + ' - PR Dashboard');
         const list = content();
-        restoreContent(list, tab.html);
+        showContent(list, tab);
         const main = document.querySelector('.main-content');
         if (main) main.scrollTop = tab.scrollTop || 0;
         renderTabs();
