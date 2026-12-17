@@ -1164,7 +1164,10 @@ a:hover {
 
 .pr-ci-hidden {
     top: -5px;
-    background-color: var(--color-text-muted);
+    background-color: var(--color-bg);
+    border-color: var(--color-border);
+    color: var(--color-text-muted);
+    font-weight: normal;
 }
 
 .pr-ci-status:hover {
