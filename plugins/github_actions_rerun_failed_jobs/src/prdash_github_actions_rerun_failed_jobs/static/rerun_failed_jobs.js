@@ -80,14 +80,6 @@
         return postAction(menu.dataset.url, formData, 'retrying');
     }
 
-    function updateBranch(menu) {
-        var formData = new FormData();
-        formData.append('owner', menu.dataset.owner);
-        formData.append('repository', menu.dataset.repository);
-        formData.append('pr_number', menu.dataset.key.split('#')[1]);
-        return postAction(menu.dataset.updateBranchUrl, formData, 'updating the branch');
-    }
-
     function finishRequest(key, state) {
         if (tracking.get(key) !== state) return false;
         state.requesting = false;
@@ -170,21 +162,6 @@
                     startTracking(menuEl);
                 }
                 menuEl.hidden = true;
-                return;
-            }
-
-            var updateBranchItem = evt.target.closest('.pr-ci-rerun-update-branch-item');
-            if (updateBranchItem) {
-                var updateBranchMenu = updateBranchItem.closest('.pr-ci-rerun-menu');
-                updateBranchMenu.hidden = true;
-                updateBranch(updateBranchMenu).then(function(result) {
-                    window.showToast(result.message, result.outcome === 'success' ? 'success' : 'error');
-                    if (result.outcome === 'success') {
-                        htmx.trigger(document.body, 'manualRefresh');
-                    }
-                }).catch(function() {
-                    window.showToast('Lost connection while updating the branch.', 'error');
-                });
                 return;
             }
 

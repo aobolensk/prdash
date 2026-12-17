@@ -738,6 +738,50 @@ class ReferencePluginIntegrationTests(TestCase):
         )
 
     @patch('dashboard.views.GitHubClient')
+    def test_update_branch_button_appears_only_when_branch_can_be_updated(self, mock_github_client):
+        PluginConfiguration.objects.create(
+            user=self.user,
+            plugin_id='github-actions-rerun-failed-jobs',
+            enabled=True,
+            granted_permissions=['github.token', 'network'],
+        )
+        github_client = MagicMock()
+        github_client.get_all_user_prs.return_value = [PullRequestInfo(
+            number=number,
+            title='Change',
+            url=f'https://github.com/owner/repo/pull/{number}',
+            repo_owner='owner',
+            repo_name='repo',
+            author='testuser',
+            author_avatar='',
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            labels=[],
+            ci_status=CIStatus(state='unknown'),
+            review_status=ReviewStatus(state='not_reviewed'),
+            draft=False,
+            additions=1,
+            deletions=1,
+            can_update_branch=can_update_branch,
+        ) for number, can_update_branch in ((123, True), (124, False))]
+        github_client.get_username.return_value = 'testuser'
+        github_client.errors = []
+        github_client.warnings = []
+        mock_github_client.return_value = github_client
+
+        response = self.client.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
+
+        self.assertContains(
+            response,
+            reverse(
+                'dashboard:plugin_route',
+                kwargs={'plugin_id': 'github-actions-rerun-failed-jobs', 'route': 'update-branch'},
+            ),
+            count=1,
+        )
+        self.assertContains(response, 'name="pr_number" value="123"')
+
+    @patch('dashboard.views.GitHubClient')
     def test_pr_preview_button_appears_for_every_pull_request(self, mock_github_client):
         PluginConfiguration.objects.create(
             user=self.user,
@@ -1160,23 +1204,28 @@ class ReferencePluginIntegrationTests(TestCase):
         )
 
     @patch('requests.put')
-    def test_rerun_plugin_reports_branch_update_network_errors(self, mock_put):
-        mock_put.side_effect = requests.exceptions.ConnectionError
+    def test_rerun_plugin_branch_update_toasts_and_refreshes_on_success(self, mock_put):
         plugin = self._plugin(
             'github_actions_rerun_failed_jobs',
             'prdash_github_actions_rerun_failed_jobs',
             'GitHubActionsRerunFailedJobsPlugin',
         )
-        response = plugin.update_branch(self._request_info('POST', form_params={
+        request = self._request_info('POST', form_params={
             'owner': 'owner',
             'repository': 'repo',
             'pr_number': '123',
-        }), {})
+        })
 
-        self.assertEqual(
-            response.data,
-            {'outcome': 'error', 'message': 'GitHub could not update the branch.'},
-        )
+        mock_put.return_value.status_code = 202
+        self.assertEqual(json.loads(plugin.update_branch(request, {}).headers['HX-Trigger']), {
+            'githubActionsRerunFailedJobsToast': {'message': 'Branch update requested.', 'type': 'success'},
+            'manualRefresh': True,
+        })
+
+        mock_put.side_effect = requests.exceptions.ConnectionError
+        self.assertEqual(json.loads(plugin.update_branch(request, {}).headers['HX-Trigger']), {
+            'githubActionsRerunFailedJobsToast': {'message': 'GitHub could not update the branch.', 'type': 'error'},
+        })
 
     @patch('requests.post')
     def test_rerun_plugin_reports_rerun_network_errors_as_toasts(self, mock_post):

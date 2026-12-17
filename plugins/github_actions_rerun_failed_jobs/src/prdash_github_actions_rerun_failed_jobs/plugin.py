@@ -42,6 +42,10 @@ class GitHubActionsRerunFailedJobsPlugin:
             slot='pr_card.meta',
             template=TemplateResource(PACKAGE, 'templates/rerun_button.html'),
         ))
+        registrar.register_ui(UIContribution(
+            slot='pr_card.meta',
+            template=TemplateResource(PACKAGE, 'templates/update_branch_button.html'),
+        ))
         registrar.register_route('rerun', self.rerun)
         registrar.register_route('rerun-track', self.rerun_track)
         registrar.register_route('update-branch', self.update_branch)
@@ -68,7 +72,8 @@ class GitHubActionsRerunFailedJobsPlugin:
             return PluginJsonResponse({'error': 'Method not allowed'}, status=405)
 
         outcome, message = self._handle_update_branch(request)
-        return PluginJsonResponse({'outcome': outcome, 'message': message})
+        success = outcome == 'success'
+        return self._toast(message, 'success' if success else 'error', refresh=success)
 
     def _handle_update_branch(self, request):
         parsed, error = GitHubActionsRerunFailedJobsPlugin._parse_update_branch_request(request)
@@ -200,15 +205,16 @@ class GitHubActionsRerunFailedJobsPlugin:
         return message or 'GitHub could not re-run the failed jobs.'
 
     @staticmethod
-    def _toast(message, toast_type='error'):
-        return PluginNoContent(headers={
-            'HX-Trigger': json.dumps({
-                'githubActionsRerunFailedJobsToast': {
-                    'message': message,
-                    'type': toast_type,
-                },
-            }),
-        })
+    def _toast(message, toast_type='error', refresh=False):
+        triggers = {
+            'githubActionsRerunFailedJobsToast': {
+                'message': message,
+                'type': toast_type,
+            },
+        }
+        if refresh:
+            triggers['manualRefresh'] = True
+        return PluginNoContent(headers={'HX-Trigger': json.dumps(triggers)})
 
 
 plugin = GitHubActionsRerunFailedJobsPlugin()

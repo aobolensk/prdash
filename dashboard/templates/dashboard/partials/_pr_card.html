@@ -64,8 +64,8 @@
                 {% endif %}
                 {% if pr.ci_status.total_count > 0 %}
                     <span class="pr-ci-count">CI: {{ pr.ci_status.passed_count }}/{{ pr.ci_status.total_count }}</span>
-                    {% if not guest_mode %}{% plugin_slot 'pr_card.meta' pr=pr %}{% endif %}
                 {% endif %}
+                {% if not guest_mode %}{% plugin_slot 'pr_card.meta' pr=pr %}{% endif %}
                 {% if pr.review_status.comment_count > 0 %}
                     <span class="pr-comments">&#128172; {{ pr.review_status.comment_count }}</span>
                 {% endif %}

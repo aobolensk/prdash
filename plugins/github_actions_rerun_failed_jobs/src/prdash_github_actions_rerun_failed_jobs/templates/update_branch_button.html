@@ -1,0 +1,16 @@
+{% if pr.can_update_branch %}
+<form class="pr-update-branch"
+      hx-post="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='update-branch' %}"
+      hx-confirm="Update branch with the latest base branch changes?"
+      hx-disabled-elt="find button">
+    {% csrf_token %}
+    <input type="hidden" name="owner" value="{{ pr.repo_owner }}">
+    <input type="hidden" name="repository" value="{{ pr.repo_name }}">
+    <input type="hidden" name="pr_number" value="{{ pr.number }}">
+    <button type="submit"
+            title="Update branch with the latest base branch changes"
+            aria-label="Update branch with the latest base branch changes">
+        <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14"></path><path d="m18 13-6-6-6 6"></path><path d="M12 7v14"></path></svg>
+    </button>
+</form>
+{% endif %}

@@ -1118,6 +1118,30 @@ class GitHubClientOpenPrsTests(TestCase):
         self.assertEqual(pr.last_commit_at, datetime(2024, 1, 2, 12, tzinfo=dt_timezone.utc))
         self.assertEqual(pr.plugin_annotations, {})
 
+    def test_can_update_branch_needs_viewer_permission_on_open_mergeable_pr(self):
+        pr_data = {
+            'number': 7,
+            'title': 'Change',
+            'url': 'https://github.com/org/update-branch/pull/7',
+            'author': {'login': 'someone', 'avatarUrl': ''},
+            'createdAt': '2024-01-01T00:00:00Z',
+            'updatedAt': '2024-01-03T00:00:00Z',
+            'mergeable': 'MERGEABLE',
+            'reviews': {'nodes': []},
+            'comments': {'totalCount': 0},
+            'reviewThreads': {'totalCount': 0},
+        }
+        cases = (
+            ({}, False),
+            ({'viewerCanUpdateBranch': True}, True),
+            ({'viewerCanUpdateBranch': True, 'mergedAt': '2024-01-02T00:00:00Z'}, False),
+            ({'viewerCanUpdateBranch': True, 'mergeable': 'CONFLICTING'}, False),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                pr = self._client()._parse_pr_from_graphql({**pr_data, **overrides}, 'org', 'update-branch')
+                self.assertIs(pr.can_update_branch, expected)
+
 
 class GitHubClientPRUnreadTests(TestCase):
     def _entry(self):

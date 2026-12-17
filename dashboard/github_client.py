@@ -69,6 +69,7 @@ PR_GRAPHQL_FIELDS = '''
     additions
     deletions
     mergeable
+    viewerCanUpdateBranch
     autoMergeRequest {
         enabledAt
         enabledBy {
@@ -377,6 +378,7 @@ class PullRequestInfo:
     head_repo_owner: str = ""
     head_repo_name: str = ""
     mergeable: Optional[str] = None
+    can_update_branch: bool = False
     merged_at: Optional[datetime] = None
     auto_merge_enabled: bool = False
     auto_merge_enabled_by: Optional[str] = None
@@ -1646,6 +1648,9 @@ class GitHubClient:
                 head_repo_owner=head_repo_owner,
                 head_repo_name=head_repo_name,
                 mergeable=mergeable,
+                can_update_branch=(
+                    pr_data.get('viewerCanUpdateBranch', False) and not merged_at and mergeable != 'CONFLICTING'
+                ),
                 merged_at=merged_at,
                 auto_merge_enabled=auto_merge_enabled,
                 auto_merge_enabled_by=auto_merge_enabled_by,
