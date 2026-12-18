@@ -873,11 +873,11 @@ a:hover {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 24px;
+    margin-bottom: 8px;
 }
 
 .content-header h1 {
-    font-size: 24px;
+    font-size: 20px;
     font-weight: 600;
     margin: 0;
 }
@@ -888,9 +888,9 @@ a:hover {
     flex-wrap: wrap;
     gap: 12px;
     align-items: center;
-    padding: 12px 0;
+    padding: 8px 0;
     border-bottom: 1px solid var(--color-border);
-    margin-bottom: 20px;
+    margin-bottom: 16px;
 }
 
 .filter-group {

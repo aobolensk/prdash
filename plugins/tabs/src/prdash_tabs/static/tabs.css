@@ -2,8 +2,8 @@
     display: flex;
     overflow-x: auto;
     overflow-y: hidden;
-    margin: -24px -24px 24px;
-    padding: 12px 24px 0;
+    margin: -24px -24px 16px;
+    padding: 6px 24px 0;
     border-bottom: 1px solid var(--color-border);
     background-color: var(--color-bg-secondary);
 }
@@ -27,7 +27,7 @@
     align-items: center;
     gap: 2px;
     margin-bottom: -1px;
-    padding: 4px 6px;
+    padding: 2px 6px;
     border: 1px solid transparent;
     border-bottom: 0;
     border-radius: var(--radius-small, 8px) var(--radius-small, 8px) 0 0;
