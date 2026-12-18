@@ -1,23 +1,48 @@
 /* exported copyBranchName */
+const TOAST_ICONS = {
+    info: '<circle cx="12" cy="12" r="9"></circle><path d="M12 11v5"></path><path d="M12 8h.01"></path>',
+    success: '<path d="m5 12 4 4L19 6"></path>',
+    warning: '<path d="M12 3 2.8 19h18.4L12 3Z"></path><path d="M12 9v4"></path><path d="M12 16h.01"></path>',
+    error: '<circle cx="12" cy="12" r="9"></circle><path d="m9 9 6 6"></path><path d="m15 9-6 6"></path>'
+};
+
 function showToast(message, type = 'error') {
     const container = document.getElementById('toast-container');
+    if (!container) return;
+
+    const toastType = ['success', 'warning', 'error'].includes(type) ? type : 'info';
     const toast = document.createElement('div');
-    toast.className = `toast toast-${type}`;
-    toast.textContent = message;
+    toast.className = `toast toast-${toastType}`;
+    toast.setAttribute('role', toastType === 'error' ? 'alert' : 'status');
+    toast.setAttribute('aria-atomic', 'true');
+    toast.innerHTML = `
+        <span class="toast-icon" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+                 fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round">${TOAST_ICONS[toastType]}</svg>
+        </span>
+        <div class="toast-content"></div>
+        <button class="toast-close" type="button" aria-label="Dismiss notification">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+                 fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="m18 6-12 12M6 6l12 12"></path>
+            </svg>
+        </button>
+        <span class="toast-progress" aria-hidden="true"></span>
+    `;
+    toast.querySelector('.toast-content').textContent = message;
 
     container.appendChild(toast);
 
     setTimeout(() => toast.classList.add('show'), 10);
 
-    setTimeout(() => {
+    const dismiss = () => {
         toast.classList.remove('show');
         setTimeout(() => toast.remove(), 300);
-    }, 5000);
+    };
 
-    toast.addEventListener('click', () => {
-        toast.classList.remove('show');
-        setTimeout(() => toast.remove(), 300);
-    });
+    setTimeout(dismiss, 5000);
+    toast.querySelector('.toast-close').addEventListener('click', dismiss);
 }
 
 function updatePrReadState(card, action) {
