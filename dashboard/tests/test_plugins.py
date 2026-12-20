@@ -597,6 +597,50 @@ class ReferencePluginIntegrationTests(TestCase):
             PluginConfiguration.objects.filter(user=self.user, enabled=True).exists()
         )
 
+    @patch('dashboard.github_client.GitHubClient')
+    def test_stats_panel_and_separate_review_load(self, github):
+        panel = '/prs/_panels/stats/stats/'
+        self.assertEqual(self.client.get(panel).status_code, 404)
+        plugin_manager.configure_user(self.user, ['stats', 'tabs'], {'stats': ['github.read', 'repos.read']})
+        TrackedRepository.objects.create(user=self.user, owner='org', name='lib')
+        TrackedRepository.objects.create(user=self.user, owner='org', name='ignored', enabled=False)
+        self.assertRedirects(self.client.get('/plugins/stats/page/?days=7'), panel + '?days=7',
+                             fetch_redirect_response=False)
+        page = self.client.get(panel)
+        self.assertContains(page, 'data-tab="plugin:stats:stats"')
+        self.assertContains(page, '/plugins/tabs/assets/tabs.js/')
+        self.assertContains(page, '/plugins/stats/assets/stats.js/', count=1)
+        fragment = self.client.get(panel + '?days=7', HTTP_HX_REQUEST='true')
+        self.assertEqual(json.loads(fragment['HX-Trigger'])['tabChanged'], 'plugin:stats:stats')
+        self.assertContains(fragment, '/plugins/stats/content/?days=7')
+        self.assertNotContains(fragment, '<html')
+        github.assert_not_called()
+
+        client = github.return_value
+        client.get_prs_for_stats.return_value = []
+        client.get_username.return_value = 'dev'
+        client.get_reviews_for_stats.side_effect = RuntimeError('review fetch failed')
+        url = '/plugins/stats/content/?days=7'
+        self.assertContains(self.client.get(url), 'Open PRs')
+        self.assertContains(self.client.get(url), 'PR Health')
+        client.get_prs_for_stats.assert_called_once_with([('org', 'lib')], 7)
+        client.get_reviews_for_stats.assert_not_called()
+        self.client.get(url + '&refresh=1')
+        self.assertEqual(client.get_prs_for_stats.call_count, 2)
+
+        reviews = self.client.get('/plugins/stats/reviews/?days=7')
+        client.get_reviews_for_stats.assert_called_once_with([('org', 'lib')], 'dev', 7)
+        self.assertContains(reviews, 'Review activity unavailable: review fetch failed')
+        self.assertNotContains(reviews, 'Reviews Given')
+        self.assertNotContains(reviews, 'No collaboration data available')
+
+    @patch('dashboard.github_client.GitHubClient')
+    def test_stats_without_enabled_repos_skip_github(self, github):
+        plugin_manager.configure_user(self.user, ['stats'], {'stats': ['github.read', 'repos.read']})
+        TrackedRepository.objects.create(user=self.user, owner='org', name='lib', enabled=False)
+        self.assertContains(self.client.get('/plugins/stats/content/'), 'Enable a repository')
+        github.assert_not_called()
+
     def test_settings_enable_only_selected_plugins(self):
         response = self.client.post(
             reverse('dashboard:save_plugins'),

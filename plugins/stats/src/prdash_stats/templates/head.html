@@ -1,13 +1,8 @@
 <style>
-/* Stats page styles */
-.stats-layout {
-    padding: 24px;
+prdash-stats {
+    display: block;
     max-width: 1200px;
     margin: 0 auto;
-}
-
-.stats-container {
-    background-color: var(--color-bg);
 }
 
 .stats-header {
@@ -26,15 +21,10 @@
     font-size: 24px;
 }
 
-.stats-controls {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-}
-
 .time-filter {
     display: flex;
+    margin-left: auto;
+    flex-wrap: wrap;
     gap: 4px;
 }
 
@@ -44,7 +34,7 @@
 
 .stats-row-2col {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 24px;
 }
 
@@ -80,12 +70,13 @@
 /* Quick Stats Grid */
 .quick-stats-grid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 16px;
     margin-bottom: 24px;
 }
 
 .stat-card {
+    overflow-wrap: anywhere;
     background-color: var(--color-bg-secondary);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-medium, 12px);
@@ -127,7 +118,7 @@
 /* Chart Containers */
 .chart-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 20px;
 }
 
@@ -142,6 +133,7 @@
 
 .velocity-summary {
     display: flex;
+    flex-wrap: wrap;
     justify-content: center;
     gap: 32px;
     margin-top: 16px;
@@ -240,7 +232,7 @@
     font-weight: 400;
     text-transform: none;
     letter-spacing: normal;
-    white-space: nowrap;
+    width: 180px;
     z-index: 100;
     margin-bottom: 6px;
     box-shadow: 0 2px 8px var(--color-shadow);
@@ -330,6 +322,7 @@
 }
 
 .leaderboard-user span {
+    overflow-wrap: anywhere;
     font-size: 13px;
     font-weight: 500;
     color: var(--color-text);
@@ -572,7 +565,7 @@
 /* Collaboration */
 .collab-sections {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px;
 }
 
@@ -599,118 +592,42 @@
     font-size: 13px;
 }
 
-.stats-error-card {
-    grid-column: 1 / -1;
-}
-
-/* Stats Loading Skeleton */
-.stats-loading {
-    position: relative;
-}
-
-.stats-loading-text {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    padding: 24px;
+.stats-note {
+    font-size: 13px;
     color: var(--color-text-secondary);
-    font-size: 14px;
 }
 
-.loading-spinner {
-    width: 20px;
-    height: 20px;
-    border: 2px solid var(--color-border);
-    border-top-color: var(--color-primary);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-}
-
-.skeleton {
-    background: linear-gradient(90deg, var(--color-bg-tertiary) 25%, var(--color-bg-secondary) 50%, var(--color-bg-tertiary) 75%);
-    background-size: 200% 100%;
-    animation: shimmer 1.5s infinite;
-    border-radius: 4px;
-}
-
-@keyframes shimmer {
-    0% {
-        background-position: 200% 0;
+@media (max-width: 1100px) {
+    .stats-row-2col {
+        grid-template-columns: minmax(0, 1fr);
     }
-    100% {
-        background-position: -200% 0;
+
+    .stat-card {
+        padding: 16px 8px;
     }
-}
 
-.skeleton-card {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    min-height: 100px;
-}
-
-.skeleton-value {
-    width: 60px;
-    height: 36px;
-    margin-bottom: 8px;
-}
-
-.skeleton-label {
-    width: 80px;
-    height: 14px;
-}
-
-.skeleton-section {
-    min-height: 200px;
-}
-
-.skeleton-title {
-    width: 120px;
-    height: 18px;
-    margin-bottom: 16px;
-}
-
-.skeleton-chart {
-    width: 100%;
-    height: 250px;
-    border-radius: 8px;
-}
-
-.skeleton-content {
-    width: 100%;
-    height: 150px;
-    border-radius: 8px;
+    .stat-value {
+        font-size: 26px;
+    }
 }
 
 @media (max-width: 768px) {
-    /* Stats responsive */
-    .stats-layout {
-        padding: 16px;
-    }
-
-    .stats-header {
-        flex-direction: column;
-        align-items: flex-start;
-    }
-
-    .stats-controls {
+    .time-filter {
+        order: 1;
         width: 100%;
-        flex-direction: column;
-        align-items: flex-start;
+        margin-left: 0;
+    }
+
+    .time-filter .btn {
+        padding: 4px 7px;
     }
 
     .quick-stats-grid {
         grid-template-columns: repeat(2, 1fr);
     }
 
-    .stats-row-2col {
-        grid-template-columns: 1fr;
-    }
-
     .chart-row {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .review-summary,
@@ -719,7 +636,7 @@
     }
 
     .collab-sections {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .aging-item {
@@ -733,3 +650,4 @@
 
 }
 </style>
+<script type="module" src="{% url 'dashboard:plugin_asset' plugin_id=plugin_id asset_name='stats.js' %}"></script>

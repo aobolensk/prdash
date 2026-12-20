@@ -1,163 +1,28 @@
-{% extends 'dashboard/base.html' %}
-{% load static %}
-
-{% block title %}Stats - PR Dashboard{% endblock %}
-
-{% block header_action %}
-<a href="{% url 'dashboard:pr_list' %}" class="btn btn-icon" title="Pull Requests">
-    <img src="{% static 'favicon.ico' %}" width="18" height="18" alt="PR Dashboard">
-</a>
-{% endblock %}
-
-{% block content %}
-<div class="stats-layout">
-    <div class="stats-container">
-        <div class="stats-header">
-            <h1>PR Statistics</h1>
-            <div class="stats-controls">
-                <div class="time-filter">
-                    <a href="?days=7"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=7"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=7"
-                       class="btn btn-small {% if days == 7 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="7">7d</a>
-                    <a href="?days=14"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=14"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=14"
-                       class="btn btn-small {% if days == 14 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="14">14d</a>
-                    <a href="?days=30"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=30"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=30"
-                       class="btn btn-small {% if days == 30 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="30">30d</a>
-                    <a href="?days=90"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=90"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=90"
-                       class="btn btn-small {% if days == 90 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="90">90d</a>
-                    <a href="?days=180"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=180"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=180"
-                       class="btn btn-small {% if days == 180 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="180">180d</a>
-                    <a href="?days=365"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=365"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=365"
-                       class="btn btn-small {% if days == 365 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="365">365d</a>
-                    <a href="?days=all"
-                       hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days=all"
-                       hx-target="#stats-content"
-                       hx-swap="innerHTML"
-                       hx-push-url="?days=all"
-                       class="btn btn-small {% if days == -1 %}btn-primary{% else %}btn-secondary{% endif %}"
-                       data-days="all">All Time</a>
-                </div>
-                <div class="refresh-wrapper">
-                    <span class="refresh-spinner htmx-indicator" id="stats-refresh-spinner"></span>
-                    <button class="btn btn-secondary" id="stats-refresh-btn" type="button"
-                            hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days={% if days == -1 %}all{% else %}{{ days }}{% endif %}"
-                            hx-target="#stats-content"
-                            hx-swap="innerHTML"
-                            hx-indicator="#stats-refresh-spinner">
-                        Refresh
-                    </button>
-                </div>
-            </div>
+{% url 'dashboard:plugin_panel' plugin_id=plugin_id name='stats' as panel_url %}
+<prdash-stats data-ttl="{{ ttl }}"
+              data-content="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days={{ period }}"
+              data-reviews="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='reviews' %}?days={{ period }}">
+    <div class="stats-header" hx-target="#pr-content" hx-sync="#pr-content:replace">
+        <h1>PR Statistics</h1>
+        <nav class="time-filter" aria-label="Period in UTC" hx-push-url="true">
+            {% for value in periods %}
+            <a href="{{ panel_url }}?days={{ value }}" hx-get="{{ panel_url }}?days={{ value }}"
+               class="btn btn-small {% if value == period %}btn-primary{% else %}btn-secondary{% endif %}"
+               {% if value == period %}aria-current="page"{% endif %}>
+                {% if value == 'all' %}All Time{% else %}{{ value }}d{% endif %}
+            </a>
+            {% endfor %}
+        </nav>
+        <div class="refresh-wrapper">
+            <button class="btn btn-secondary btn-icon-square" id="pr-refresh-btn" type="button"
+                    title="Refresh (R)" aria-label="Refresh">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                     stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M3 14a8.5 8.5 0 0 0 14 3l3-4"/>
+                </svg>
+            </button>
         </div>
-
-        {% if not repos %}
-        <div class="empty-state">
-            <p>No repositories tracked. Add some repositories from the dashboard to see stats.</p>
-            <a href="{% url 'dashboard:pr_list' %}" class="btn btn-primary">Go to Dashboard</a>
-        </div>
-        {% else %}
-
-        <!-- Stats content loaded via HTMX -->
-        <div id="stats-content"
-             hx-get="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days={% if days == -1 %}all{% else %}{{ days }}{% endif %}"
-             hx-trigger="load"
-             hx-swap="innerHTML">
-            <!-- Loading skeleton -->
-            <div class="stats-loading">
-                <!-- Quick Stats Skeleton -->
-                <div class="quick-stats-grid">
-                    <div class="stat-card skeleton-card">
-                        <div class="skeleton skeleton-value"></div>
-                        <div class="skeleton skeleton-label"></div>
-                    </div>
-                    <div class="stat-card skeleton-card">
-                        <div class="skeleton skeleton-value"></div>
-                        <div class="skeleton skeleton-label"></div>
-                    </div>
-                    <div class="stat-card skeleton-card">
-                        <div class="skeleton skeleton-value"></div>
-                        <div class="skeleton skeleton-label"></div>
-                    </div>
-                    <div class="stat-card skeleton-card">
-                        <div class="skeleton skeleton-value"></div>
-                        <div class="skeleton skeleton-label"></div>
-                    </div>
-                </div>
-
-                <!-- Charts Row Skeleton -->
-                <div class="stats-row">
-                    <div class="stats-section stats-section-wide skeleton-section">
-                        <div class="skeleton skeleton-title"></div>
-                        <div class="skeleton skeleton-chart"></div>
-                    </div>
-                </div>
-
-                <!-- Two Column Row Skeleton -->
-                <div class="stats-row stats-row-2col">
-                    <div class="stats-section skeleton-section">
-                        <div class="skeleton skeleton-title"></div>
-                        <div class="skeleton skeleton-content"></div>
-                    </div>
-                    <div class="stats-section skeleton-section">
-                        <div class="skeleton skeleton-title"></div>
-                        <div class="skeleton skeleton-content"></div>
-                    </div>
-                </div>
-
-                <!-- Two Column Row Skeleton -->
-                <div class="stats-row stats-row-2col">
-                    <div class="stats-section skeleton-section">
-                        <div class="skeleton skeleton-title"></div>
-                        <div class="skeleton skeleton-content"></div>
-                    </div>
-                    <div class="stats-section skeleton-section">
-                        <div class="skeleton skeleton-title"></div>
-                        <div class="skeleton skeleton-content"></div>
-                    </div>
-                </div>
-
-                <div class="stats-loading-text">
-                    <div class="loading-spinner"></div>
-                    <span>Loading statistics...</span>
-                </div>
-            </div>
-        </div>
-
-        {% endif %}
     </div>
-</div>
-
-{% if repos %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script src="{% url 'dashboard:plugin_asset' plugin_id=plugin_id asset_name='stats.js' %}"></script>
-{% endif %}
-{% endblock %}
+    <div id="stats-content"></div>
+    <div id="stats-reviews"></div>
+</prdash-stats>

@@ -95,6 +95,10 @@ class HoursDisplayFilterTests(TestCase):
         self.assertEqual(hours_display(0), '0h')
         self.assertEqual(hours_display(None), '0h')
 
+    def test_hours_display_sub_hour_stats(self):
+        self.assertEqual(hours_display(0.5), '30m')
+        self.assertEqual(hours_display(0.001), '<1m')
+
     def test_hours_display_hours_only(self):
         """Verify <24h format."""
         self.assertEqual(hours_display(12), '12h')

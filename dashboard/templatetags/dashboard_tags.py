@@ -113,6 +113,9 @@ def hours_display(hours):
     except (ValueError, TypeError):
         return "0h"
 
+    if 0 < hours < 1:
+        minutes = int(hours * 60)
+        return f"{minutes}m" if minutes else "<1m"
     if hours >= 24:
         days = int(hours / 24)
         remaining_hours = int(hours % 24)

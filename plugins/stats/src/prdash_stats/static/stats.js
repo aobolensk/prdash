@@ -1,64 +1,90 @@
-// Initialize charts after HTMX loads the stats content
-document.body.addEventListener('htmx:afterSwap', function(event) {
-    if (event.detail.target.id === 'stats-content') {
-        initializeCharts();
-    }
-});
+let chartLibrary
+let repoVersion = 0
 
-if (document.getElementById('velocityChart')) {
-    initializeCharts();
+document.addEventListener('repoToggled', () => { repoVersion++ }, true)
+
+function loadCharts() {
+    if (window.Chart) return Promise.resolve()
+    if (!chartLibrary) {
+        chartLibrary = new Promise((resolve, reject) => {
+            const script = document.createElement('script')
+            script.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js'
+            script.onload = resolve
+            script.onerror = reject
+            document.head.appendChild(script)
+        })
+    }
+    return chartLibrary
 }
 
-// Update active state on time filter buttons and show loading
-document.body.addEventListener('htmx:beforeRequest', function(event) {
-    if (event.detail.target && event.detail.target.id === 'stats-content') {
-        // Update button active states
-        const clickedBtn = event.detail.elt;
-        if (clickedBtn && clickedBtn.closest('.time-filter')) {
-            document.querySelectorAll('.time-filter .btn').forEach(btn => {
-                btn.classList.remove('btn-primary');
-                btn.classList.add('btn-secondary');
-            });
-            clickedBtn.classList.remove('btn-secondary');
-            clickedBtn.classList.add('btn-primary');
-
-            // Keep refresh button URL in sync with selected time period
-            const refreshBtn = document.getElementById('stats-refresh-btn');
-            const filterUrl = clickedBtn.getAttribute('hx-get');
-            if (refreshBtn && filterUrl) {
-                refreshBtn.setAttribute('hx-get', filterUrl);
-                htmx.process(refreshBtn);
-            }
-        }
-
-        // Show loading skeleton
-        const statsContent = document.getElementById('stats-content');
-        if (statsContent) {
-            statsContent.innerHTML = `
-                <div class="stats-loading">
-                    <div class="quick-stats-grid">
-                        <div class="stat-card skeleton-card"><div class="skeleton skeleton-value"></div><div class="skeleton skeleton-label"></div></div>
-                        <div class="stat-card skeleton-card"><div class="skeleton skeleton-value"></div><div class="skeleton skeleton-label"></div></div>
-                        <div class="stat-card skeleton-card"><div class="skeleton skeleton-value"></div><div class="skeleton skeleton-label"></div></div>
-                        <div class="stat-card skeleton-card"><div class="skeleton skeleton-value"></div><div class="skeleton skeleton-label"></div></div>
-                    </div>
-                    <div class="stats-row"><div class="stats-section stats-section-wide skeleton-section"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-chart"></div></div></div>
-                    <div class="stats-row stats-row-2col">
-                        <div class="stats-section skeleton-section"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-content"></div></div>
-                        <div class="stats-section skeleton-section"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-content"></div></div>
-                    </div>
-                    <div class="stats-row stats-row-2col">
-                        <div class="stats-section skeleton-section"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-content"></div></div>
-                        <div class="stats-section skeleton-section"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-content"></div></div>
-                    </div>
-                    <div class="stats-loading-text"><div class="loading-spinner"></div><span>Loading statistics...</span></div>
-                </div>
-            `;
+class StatsPanel extends HTMLElement {
+    connectedCallback() {
+        if (this.repoVersion !== repoVersion || Date.now() >= this.expiresAt) {
+            this.load(false)
+        } else {
+            this.drawCharts()
         }
     }
-});
 
-function initializeCharts() {
+    disconnectedCallback() {
+        this.destroyCharts()
+        // Tabs moves a hidden panel into a document fragment.
+        if (!this.parentNode) this.controller?.abort()
+    }
+
+    destroyCharts() {
+        if (this.cleanup) this.cleanup()
+        this.cleanup = null
+    }
+
+    async drawCharts() {
+        if (!this.isConnected || !this.querySelector('canvas')) return
+        try {
+            await loadCharts()
+        } catch {
+            chartLibrary = null
+            this.querySelectorAll('.chart-container').forEach(container => {
+                container.textContent = 'Could not load charts. Try refreshing.'
+            })
+            return
+        }
+        if (!this.isConnected || this.cleanup || !this.querySelector('canvas')) return
+        this.cleanup = initializeCharts(this)
+    }
+
+    async load(refresh) {
+        this.repoVersion = repoVersion
+        this.expiresAt = Date.now() + Number(this.dataset.ttl) * 1000
+        this.controller?.abort()
+        this.controller = new AbortController()
+        const { signal } = this.controller
+        const content = this.querySelector('#stats-content')
+        const reviews = this.querySelector('#stats-reviews')
+        this.destroyCharts()
+        reviews.replaceChildren()
+        const loadSection = async (target, url, label) => {
+            target.innerHTML = `<div class="pr-loading" role="status"><div class="loading-spinner"></div>Loading ${label}...</div>`
+            try {
+                const response = await fetch(url + (refresh ? '&refresh=1' : ''), { signal })
+                if (!response.ok || response.redirected) throw new Error()
+                const html = await response.text()
+                if (!signal.aborted) target.innerHTML = html
+            } catch {
+                if (!signal.aborted) {
+                    target.innerHTML = `<p class="stats-error" role="alert">Could not load ${label}. Try refreshing.</p>`
+                }
+            }
+        }
+        await loadSection(content, this.dataset.content, 'PR statistics')
+        if (signal.aborted || !this.parentNode || content.querySelector('.empty-state')) return
+        this.drawCharts()
+        await loadSection(reviews, this.dataset.reviews, 'review activity')
+    }
+}
+
+customElements.define('prdash-stats', StatsPanel)
+
+function initializeCharts(panel) {
     // Get theme-aware colors
     function getChartColors() {
         const style = getComputedStyle(document.documentElement);
@@ -69,15 +95,15 @@ function initializeCharts() {
             text: style.getPropertyValue('--color-text').trim() || '#24292f',
             textSecondary: style.getPropertyValue('--color-text-secondary').trim() || '#57606a',
             border: style.getPropertyValue('--color-border').trim() || '#d0d7de',
-            bgSecondary: style.getPropertyValue('--color-bg-secondary').trim() || '#f6f8fa',
         };
     }
 
-    let colors = getChartColors();
-    let charts = [];
+    const colors = getChartColors();
+    const charts = [];
 
     // Common chart options
     const commonOptions = {
+        animation: false,
         responsive: true,
         maintainAspectRatio: false,
         plugins: {
@@ -101,10 +127,12 @@ function initializeCharts() {
         }
     };
 
+    const velocitySource = panel.querySelector('#velocityData');
+    const velocityData = velocitySource && JSON.parse(velocitySource.textContent);
+
     // Velocity Chart (PRs over time)
-    const velocityCtx = document.getElementById('velocityChart');
+    const velocityCtx = panel.querySelector('#velocityChart');
     if (velocityCtx) {
-        const velocityData = JSON.parse(document.getElementById('velocityData').textContent);
         const velocityChart = new Chart(velocityCtx, {
             type: 'line',
             data: {
@@ -144,9 +172,8 @@ function initializeCharts() {
     }
 
     // Lines Changed Chart
-    const linesCtx = document.getElementById('linesChart');
+    const linesCtx = panel.querySelector('#linesChart');
     if (linesCtx) {
-        const velocityData = JSON.parse(document.getElementById('velocityData').textContent);
         const linesChart = new Chart(linesCtx, {
             type: 'bar',
             data: {
@@ -189,9 +216,9 @@ function initializeCharts() {
     }
 
     // Repo Distribution Pie Chart
-    const repoCtx = document.getElementById('repoChart');
+    const repoCtx = panel.querySelector('#repoChart');
     if (repoCtx) {
-        const repoData = JSON.parse(document.getElementById('repoData').textContent);
+        const repoData = JSON.parse(panel.querySelector('#repoData').textContent);
         const repoChart = new Chart(repoCtx, {
             type: 'doughnut',
             data: {
@@ -207,11 +234,13 @@ function initializeCharts() {
                         '#0550ae',
                         '#1a7f37',
                         '#cf222e',
+                        '#8250df',
                     ],
                     borderWidth: 0
                 }]
             },
             options: {
+                animation: false,
                 responsive: true,
                 maintainAspectRatio: false,
                 plugins: {
@@ -220,6 +249,12 @@ function initializeCharts() {
                         labels: {
                             color: colors.text,
                             font: { size: 11 },
+                            generateLabels(chart) {
+                                return Chart.overrides.doughnut.plugins.legend.labels.generateLabels(chart).map(item => {
+                                    if (item.text.length > 20) item.text = item.text.slice(0, 17) + '...'
+                                    return item
+                                })
+                            },
                             boxWidth: 12,
                             padding: 8
                         }
@@ -230,44 +265,30 @@ function initializeCharts() {
         charts.push(repoChart);
     }
 
-    // Update charts on theme change
-    const observer = new MutationObserver(function(mutations) {
-        mutations.forEach(function(mutation) {
-            if (mutation.attributeName === 'data-theme') {
-                colors = getChartColors();
-                charts.forEach(chart => {
-                    // Update colors
-                    if (chart.options.plugins?.legend?.labels) {
-                        chart.options.plugins.legend.labels.color = colors.text;
-                    }
-                    if (chart.options.scales?.x) {
-                        chart.options.scales.x.ticks.color = colors.textSecondary;
-                        chart.options.scales.x.grid.color = colors.border;
-                    }
-                    if (chart.options.scales?.y) {
-                        chart.options.scales.y.ticks.color = colors.textSecondary;
-                        chart.options.scales.y.grid.color = colors.border;
-                    }
-                    chart.update();
-                });
-            }
-        });
-    });
-
-    observer.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['data-theme']
-    });
+    const observer = new MutationObserver(() => {
+        panel.destroyCharts()
+        panel.drawCharts()
+    })
+    observer.observe(document.documentElement, { attributeFilter: ['data-theme'] })
+    return () => {
+        observer.disconnect()
+        charts.forEach(chart => chart.destroy())
+    }
 }
 
 document.addEventListener('click', function(event) {
-    const button = event.target.closest('.health-stat[data-toggle]');
-    if (!button) return;
-    const target = document.getElementById(button.getAttribute('data-toggle'));
-    const icon = button.querySelector('.health-stat-icon');
-    if (!target) return;
-    const opening = target.style.display === 'none';
-    target.style.display = opening ? 'block' : 'none';
-    if (icon) icon.textContent = opening ? '\u2212' : '+';
-    button.classList.toggle('active', opening);
-});
+    const panel = event.target.closest('prdash-stats')
+    if (!panel) return
+    if (event.target.closest('#pr-refresh-btn')) {
+        panel.load(true)
+        return
+    }
+    const button = event.target.closest('.health-stat[data-toggle]')
+    if (!button) return
+    const target = panel.querySelector('#' + button.dataset.toggle)
+    const opening = target.style.display === 'none'
+    target.style.display = opening ? 'block' : 'none'
+    button.querySelector('.health-stat-icon').textContent = opening ? '\u2212' : '+'
+    button.classList.toggle('active', opening)
+    button.setAttribute('aria-expanded', opening)
+})
