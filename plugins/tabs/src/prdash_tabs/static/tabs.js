@@ -18,8 +18,7 @@
     const currentScript = document.currentScript;
     const storageKey = 'prdash-tabs:' +
         (currentScript && currentScript.dataset.userId || 'user');
-    const inFlightRequests = new Set();
-    const syntheticSources = new WeakSet();
+    let activeRequest = null;
     let tabs = [];
     let activeTab = null;
 
@@ -106,7 +105,7 @@
 
     function stashPanel(tab) {
         const list = content();
-        if (!tab || !list || !isPanelTab(tab)) return;
+        if (!tab || !list || !isPanelTab(tab) || list.dataset.currentTab !== tab.id) return;
         tab.nodes = document.createDocumentFragment();
         tab.nodes.append(...list.childNodes);
     }
@@ -445,12 +444,10 @@
         saveTab(activeTab);
     }
 
-    function abortRequests() {
-        inFlightRequests.forEach(function(source) {
-            if (window.htmx) window.htmx.trigger(source, 'htmx:abort');
-            if (syntheticSources.has(source)) source.remove();
-        });
-        inFlightRequests.clear();
+    function abortRequest() {
+        const request = activeRequest;
+        activeRequest = null;
+        if (request) request.abort();
     }
 
     function updateHistory(tab, url) {
@@ -466,7 +463,7 @@
     function requestTab(tab, url, fromHistory = false) {
         const previousTab = activeTab;
         if (!fromHistory) captureActive();
-        abortRequests();
+        abortRequest();
         if (previousTab && previousTab !== tab) {
             stashPanel(previousTab);
             scheduleBackgroundRefresh(previousTab);
@@ -477,7 +474,6 @@
         source.prdashTab = tab;
         source.hidden = true;
         document.body.appendChild(source);
-        syntheticSources.add(source);
         tab.url = url;
         tab.html = null;
         tab.nodes = null;
@@ -495,6 +491,8 @@
                 source: source,
                 target: '#pr-content',
                 swap: 'innerHTML'
+            }).catch(function(error) {
+                if (error) throw error;
             });
         } else {
             window.location.href = url;
@@ -505,7 +503,7 @@
         if (tab === activeTab) return;
         const previousTab = activeTab;
         captureActive();
-        abortRequests();
+        abortRequest();
         if (!hasContent(tab)) {
             requestTab(tab, tab.url);
             return;
@@ -584,7 +582,10 @@
             mergeParams(url, params, names);
         }
         const href = url.pathname + url.search;
-        const id = groupForUrl(href);
+        openListTab(groupForUrl(href), href);
+    }
+
+    function openListTab(id, href) {
         const existing = tabs.find(function(tab) { return tab.id === id; });
         if (existing === activeTab) return;
         if (existing && existing.currentRepo === repoForUrl(id, href)) {
@@ -615,7 +616,7 @@
         const wasActive = tabs[index] === activeTab;
         if (wasActive) {
             captureActive();
-            abortRequests();
+            abortRequest();
         }
         tabs.splice(index, 1);
         if (!tabs.length) {
@@ -702,6 +703,14 @@
             activateTab(tabs.find(function(tab) { return tab.id === prdashTab.dataset.prdashTab; }));
             return;
         }
+        const repoLink = event.target.closest('.repo-link[data-repo]');
+        if (repoLink && activeTab && isPanelTab(activeTab) && event.button === 0 &&
+                !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+            event.preventDefault();
+            event.stopPropagation();
+            openListTab('my_prs', repoLink.getAttribute('data-url-my_prs'));
+            return;
+        }
         const switchLink = event.target.closest('#pr-content .tab-navigation a.tab');
         if (switchLink && activeTab && (activeTab.id === 'my_prs' || activeTab.id === 'my_prs_merged') && event.button === 0 &&
                 !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
@@ -719,20 +728,16 @@
 
     document.addEventListener('htmx:beforeRequest', function(event) {
         if (event.detail.target && event.detail.target.id === 'pr-content') {
-            inFlightRequests.forEach(function(source) {
-                if (source !== event.detail.elt && window.htmx) {
-                    window.htmx.trigger(source, 'htmx:abort');
-                }
-            });
-            inFlightRequests.clear();
-            inFlightRequests.add(event.detail.elt);
+            // hx-sync can attach the XHR to a different element than the clicked link.
+            abortRequest();
+            activeRequest = event.detail.xhr;
         }
     });
 
     document.addEventListener('htmx:afterRequest', function(event) {
-        inFlightRequests.delete(event.detail.elt);
-        if (syntheticSources.has(event.detail.elt)) event.detail.elt.remove();
+        if (activeRequest === event.detail.xhr) activeRequest = null;
         const tab = event.detail.elt.prdashTab;
+        if (tab) event.detail.elt.remove();
         if (tab && tab.pendingRender) {
             tab.pendingRender = false;
             renderTabs();
@@ -835,7 +840,7 @@
             return;
         }
         const previousTab = activeTab;
-        abortRequests();
+        abortRequest();
         if (previousTab && previousTab !== tab) {
             stashPanel(previousTab);
             scheduleBackgroundRefresh(previousTab);
