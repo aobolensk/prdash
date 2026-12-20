@@ -1,0 +1,9 @@
+{% load dashboard_tags %}
+{% if labels %}
+    <div class="pr-labels-inline">
+        {% for label in labels %}
+            <span class="pr-label"
+                  style="background-color: #{{ label.color }}; color: {% if label.color|is_light_color %}#000{% else %}#fff{% endif %}">{{ label.name }}</span>
+        {% endfor %}
+    </div>
+{% endif %}

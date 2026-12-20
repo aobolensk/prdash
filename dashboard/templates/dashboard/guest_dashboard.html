@@ -2,22 +2,18 @@
 
 {% block title %}{% if selected_repo %}{{ selected_repo.owner }}/{{ selected_repo.name }}{% else %}Open Pull Requests{% endif %} - PR Dashboard{% endblock %}
 
-{% block header_left %}
-    <button type="button" id="sidebar-toggle" class="btn btn-icon" aria-label="Collapse sidebar" title="Collapse sidebar">
-        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
-    </button>
-{% endblock %}
+{% block header_left %}{% include 'dashboard/partials/_sidebar_toggle.html' %}{% endblock %}
 
 {% block content %}
 <div class="dashboard-layout"
      id="dashboard-layout"
      data-current-tab="my_prs"
      data-current-repo="{% if selected_repo %}{{ selected_repo.owner }}/{{ selected_repo.name }}{% endif %}">
-    <aside class="sidebar">
+    <aside class="sidebar" id="dashboard-sidebar">
         <div class="sidebar-section">
             <h2 class="sidebar-title">Views</h2>
             <a href="{% url 'dashboard:guest_dashboard' %}"
-               class="sidebar-link {% if not selected_repo %}active{% endif %}">
+               class="sidebar-link {% if not selected_repo %}active{% endif %}" aria-label="Open Pull Requests">
                 <svg class="sidebar-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>
                 <span class="sidebar-label">Open Pull Requests</span>
             </a>

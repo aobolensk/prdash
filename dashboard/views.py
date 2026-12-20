@@ -15,7 +15,6 @@ from django.utils.dateparse import parse_datetime
 from django.utils.http import http_date
 from django.utils.safestring import mark_safe
 from django.views.static import was_modified_since
-from dataclasses import asdict
 from datetime import timedelta
 import hashlib
 import json
@@ -43,6 +42,7 @@ from .middleware import (
 )
 from .github_client import GitHubClient
 from .guest_service import enrich_guest_pull_requests, fetch_guest_dashboard_pull_requests
+from .listing import list_context, list_render_hash, paginate, render_list_partial, sidebar_links
 from .plugin_manager import plugin_manager
 from prdash.plugin_api import (
     PR_LIST_PROCESS_HOOK,
@@ -62,56 +62,6 @@ logger = logging.getLogger(__name__)
 # Keyed by _pr_fetch_key().
 _pr_fetch_jobs = {}
 _pr_fetch_jobs_lock = threading.Lock()
-
-
-def _compute_pr_render_hash(
-    prs, *, auto_refresh_enabled, auto_refresh_interval, current_username, page_number, stale_data, render_path,
-    unread_tracking_enabled, unread_pr_keys, pr_fetch=None,
-):
-    """Hash the data that determines the rendered _pr_content.html output for a poll.
-
-    pr_counts/errors/warnings are excluded: _pr_content.html doesn't render
-    them (counts are sidebar-only, errors/warnings only surface as toasts on
-    a full page load), so they can't affect the swapped partial's HTML.
-    """
-    payload = json.dumps(
-        {
-            'prs': [asdict(pr) for pr in prs],
-            'auto_refresh_enabled': auto_refresh_enabled,
-            'auto_refresh_interval': auto_refresh_interval,
-            'current_username': current_username,
-            'page_number': page_number,
-            'stale_data': stale_data,
-            'render_path': render_path,
-            'unread_tracking_enabled': unread_tracking_enabled,
-            'unread_pr_keys': sorted(unread_pr_keys),
-            'pr_fetch': pr_fetch and {
-                'snapshot': pr_fetch['snapshot'] and {
-                    'fetched_at': pr_fetch['snapshot']['fetched_at'],
-                    'partial': pr_fetch['snapshot']['partial'],
-                },
-                'job_state': (pr_fetch['job'] or {}).get('state'),
-            },
-        },
-        sort_keys=True,
-        default=str,
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
-
-
-def _compute_issue_render_hash(issues, *, auto_refresh_enabled, auto_refresh_interval, page_number, render_path):
-    payload = json.dumps(
-        {
-            'issues': [asdict(issue) for issue in issues],
-            'auto_refresh_enabled': auto_refresh_enabled,
-            'auto_refresh_interval': auto_refresh_interval,
-            'page_number': page_number,
-            'render_path': render_path,
-        },
-        sort_keys=True,
-        default=str,
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _invalidate_pr_results_cache(user):
@@ -446,23 +396,15 @@ def _unread_pr_keys(user, prs, username, client):
     return unread
 
 
-def _pr_list_page_title(active_tab, plugin_page, current_repo):
-    tab_titles = {
-        'review_requests': 'Review Requests',
-        'assigned': 'Assigned',
-        'merged': 'Merged PRs',
-        'author': 'PRs by Author',
-        'author_merged': 'PRs by Author',
-    }
-    page_title = plugin_page['title'] if plugin_page else tab_titles.get(active_tab, 'My PRs')
-    if current_repo:
-        page_title = f'{page_title} - {current_repo.full_name}'
-    return f'{page_title} - PR Dashboard'
-
-
 def _render_pr_list_page(request, context, *, user_prefs):
+    if 'pr_counts' not in context:
+        context['pr_counts'] = _cached_pr_counts(request.user, request.repository_profile)
     context['plugin_pages'] = plugin_manager.pr_list_pages(request.user, request)
     context['plugin_panels'] = plugin_manager.sidebar_panels(request.user, request)
+    context['sidebar_links'] = sidebar_links(
+        context['current_tab'], context['current_repo'], context['pr_counts'],
+        context['plugin_pages'], context['plugin_panels'],
+    )
     context['show_pr_suggestions'] = user_prefs.show_pr_suggestions
     response = render(request, 'dashboard/pr_list.html', context)
     add_never_cache_headers(response)
@@ -470,50 +412,23 @@ def _render_pr_list_page(request, context, *, user_prefs):
     return response
 
 
-def _pr_list_shell(request, repos, active_tab, owner, repo, plugin_page, query, author, profile):
-    """Serve everything except the PR list right away. The list loads via hx-trigger="load"."""
-    current_repo = None
-    if owner and repo:
-        current_repo = get_object_or_404(
-            TrackedRepository, user=request.user, profile=profile, owner=owner, name=repo
-        )
-    user_prefs = _get_user_preferences(request.user)
-    context = {
-        'repos': repos,
-        'current_repo': current_repo,
-        'active_tab': active_tab,
-        'author': author,
-        'filters': query.parameters,
-        'has_active_filters': query.affects_count,
-        'auto_refresh_enabled': user_prefs.is_auto_refresh_enabled_for_tab(active_tab),
-        'auto_refresh_interval': user_prefs.get_auto_refresh_interval_seconds_for_tab(active_tab),
-        'auto_refresh_interval_mins': user_prefs.get_auto_refresh_interval_for_tab(active_tab),
-        'pr_counts': _cached_pr_counts(request.user, profile),
-        'page_title': _pr_list_page_title(active_tab, plugin_page, current_repo),
-        'plugin_page': plugin_page,
-        'defer_content_url': request.get_full_path(),
-    }
-    return _render_pr_list_page(request, context, user_prefs=user_prefs)
-
-
-def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
+def _pr_list_view(request, *, fetch_prs, active_tab,
                   owner=None, repo=None, post_filter=None, post_filter_factory=None,
                   base_fetch_options=None, query_defaults=None, author_required=False,
                   plugin_page=None):
-    """
-    Generic PR list view helper.
-
-    Args:
-        fetch_prs: Callable(client, repo_tuples_or_owner_repo, fetch_options) -> list of PRs
-        active_tab: Value for context['active_tab']
-        tab_changed: Value for HX-Trigger tabChanged
-        owner/repo: If provided, filters to single repo
-        post_filter: Optional callable(prs, username) -> filtered prs
-        post_filter_factory: Optional callable(client) -> post_filter function
-        plugin_page: The plugin PR list page being served, from plugin_manager.pr_list_page
-    """
     profile = request.repository_profile
-    repos = TrackedRepository.objects.filter(user=request.user, profile=profile)
+    user_prefs = _get_user_preferences(request.user)
+    tab_titles = {
+        'review_requests': 'Review Requests',
+        'assigned': 'Assigned',
+        'merged': 'Merged PRs',
+        'author': 'PRs by Author',
+        'author_merged': 'PRs by Author',
+    }
+    title = plugin_page['title'] if plugin_page else tab_titles.get(active_tab, 'My PRs')
+    context = list_context(request, user_prefs, active_tab, title, owner, repo)
+    repos = context['repos']
+    current_repo = context['current_repo']
     fetch_on_demand = bool(plugin_page and plugin_page['fetch_on_demand'])
 
     client = GitHubClient(request.user)
@@ -524,8 +439,15 @@ def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
     author = query.parameters.get('author') or None
     if author_required:
         author = request.GET.get('author', '').strip() or None
+    context.update({
+        'author': author,
+        'filters': query.parameters,
+        'has_active_filters': query.affects_count,
+        'plugin_page': plugin_page,
+    })
     if request.headers.get('HX-Request') != 'true' and not fetch_on_demand:
-        return _pr_list_shell(request, repos, active_tab, owner, repo, plugin_page, query, author, profile)
+        context['defer_content_url'] = request.get_full_path()
+        return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
     fetch_options = dict(base_fetch_options or {})
     fetch_options.update(query.fetch_options)
@@ -536,23 +458,14 @@ def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
     query_cache_vary = _query_cache_vary(query, (author or '') if author_required else None)
     pr_fetch = None
 
-    if owner and repo:
-        current_repo = get_object_or_404(
-            TrackedRepository, user=request.user, profile=profile, owner=owner, name=repo
-        )
+    if current_repo:
         prs = fetch_prs(client, owner, repo, fetch_options) if author or not author_required else []
-        repo_changed = f'{owner}/{repo}'
     elif fetch_on_demand:
-        current_repo = None
         pr_fetch = _pr_fetch_context(request.user, profile, plugin_page, query_cache_vary)
         prs = list(pr_fetch['snapshot']['prs']) if pr_fetch['snapshot'] else []
-        repo_changed = ''
     else:
-        current_repo = None
-        enabled_repos = repos.filter(enabled=True)
-        repo_tuples = [(r.owner, r.name) for r in enabled_repos]
+        repo_tuples = list(repos.filter(enabled=True).values_list('owner', 'name'))
         prs = fetch_prs(client, repo_tuples, fetch_options) if author or not author_required else []
-        repo_changed = ''
 
     results_cache_key = (
         f"pr_results:{request.user.id}:{profile.id}:{cache_gen}:{request.path}:"
@@ -586,20 +499,8 @@ def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
         request,
     )
 
-    user_prefs = _get_user_preferences(request.user)
-
-    # Cache the count for this tab (only when no filters are active)
-    # Map active_tab to cache key
-    tab_to_cache_key = {
-        'open': 'my_prs',
-        'review_requests': 'review_requests',
-        'assigned': 'assigned',
-    }
-    cache_key_suffix = tab_to_cache_key.get(active_tab)
-    if cache_key_suffix and not current_repo and not query.affects_count:
-        # Only cache when viewing all repos with no filters
-        count_cache_key = f"pr_count:{request.user.id}:{profile.id}:{cache_key_suffix}"
-        cache.set(count_cache_key, len(prs), PR_COUNT_CACHE_TTL)
+    if active_tab in ('open', 'review_requests', 'assigned') and not current_repo and not query.affects_count:
+        cache.set(f"pr_count:{request.user.id}:{profile.id}:{context['current_tab']}", len(prs), PR_COUNT_CACHE_TTL)
 
     unread_tracking_enabled = user_prefs.highlight_unread_prs
     unread_pr_keys = (
@@ -607,87 +508,33 @@ def _pr_list_view(request, *, fetch_prs, active_tab, tab_changed,
         if unread_tracking_enabled else set()
     )
 
-    page_obj = None
-    page_size = user_prefs.pr_list_page_size
-    if page_size:
-        paginator = Paginator(prs, page_size)
-        try:
-            page_number = int(request.GET.get('page', 1))
-        except (ValueError, TypeError):
-            page_number = 1
-        page_number = max(1, min(page_number, paginator.num_pages))
-        page_obj = paginator.page(page_number)
-        prs = page_obj.object_list
-
-    pr_counts = _cached_pr_counts(request.user, profile)
-    page_title = _pr_list_page_title(active_tab, plugin_page, current_repo)
-
-    render_hash = _compute_pr_render_hash(
-        prs,
-        auto_refresh_enabled=user_prefs.is_auto_refresh_enabled_for_tab(active_tab),
-        auto_refresh_interval=user_prefs.get_auto_refresh_interval_seconds_for_tab(active_tab),
-        current_username=current_username,
-        page_number=page_obj.number if page_obj else None,
-        stale_data=stale_data,
-        render_path=request.get_full_path(),
-        unread_tracking_enabled=unread_tracking_enabled,
-        unread_pr_keys=unread_pr_keys,
-        pr_fetch=pr_fetch,
-    )
-
-    context = {
+    context['total_count'] = len(prs)
+    prs, page_obj = paginate(request, prs, user_prefs.pr_list_page_size)
+    context.update({
         'prs': prs,
-        'repos': repos,
-        'current_repo': current_repo,
-        'active_tab': active_tab,
-        'author': author,
         'current_username': current_username,
-        'filters': query.parameters,
-        'has_active_filters': query.affects_count,
         'unread_tracking_enabled': unread_tracking_enabled,
         'unread_pr_keys': unread_pr_keys,
         'errors': client.errors,
         'warnings': client.warnings,
-        'auto_refresh_enabled': user_prefs.is_auto_refresh_enabled_for_tab(active_tab),
-        'auto_refresh_interval': user_prefs.get_auto_refresh_interval_seconds_for_tab(active_tab),
-        'auto_refresh_interval_mins': user_prefs.get_auto_refresh_interval_for_tab(active_tab),
-        'pr_counts': pr_counts,
+        'pr_counts': _cached_pr_counts(request.user, profile),
         'page_obj': page_obj,
-        'page_title': page_title,
         'stale_data': stale_data,
-        'pr_render_hash': render_hash,
-        'plugin_page': plugin_page,
         'pr_fetch': pr_fetch,
-    }
-
+    })
+    snapshot = pr_fetch and pr_fetch['snapshot']
+    context['pr_render_hash'] = list_render_hash(
+        request, context, prs,
+        current_username=current_username,
+        stale_data=stale_data,
+        unread_tracking_enabled=unread_tracking_enabled,
+        unread_pr_keys=sorted(unread_pr_keys),
+        has_repos=bool(prs or repos),
+        snapshot=snapshot and (snapshot['fetched_at'], snapshot['partial']),
+        job_state=pr_fetch and (pr_fetch['job'] or {}).get('state'),
+    )
     if request.headers.get('HX-Request') == 'true':
-        triggers = {
-            'tabChanged': tab_changed,
-            'pageTitle': page_title,
-            'repoChanged': repo_changed,
-            'staleData': stale_data,
-            'prCounts': pr_counts,
-        }
-        if not stale_data and not fetch_on_demand:
-            triggers['refreshedAt'] = timezone.now().isoformat()
-        triggers.update(client.get_notification_triggers())
-
-        # Only auto-refresh polls (identified by the triggering element's id) are
-        # eligible for the render-skip: they always re-request the URL the DOM
-        # already shows, unlike tab/filter navigation which targets a new URL.
-        is_auto_refresh_poll = request.headers.get('HX-Trigger') == 'auto-refresh-container'
-        if is_auto_refresh_poll and request.headers.get('X-PR-Render-Hash') == render_hash:
-            # Nothing changed since this browser rendered the partial, so leave its DOM untouched.
-            response = HttpResponse(status=204)
-            response['HX-Reswap'] = 'none'
-            response['HX-Trigger'] = json.dumps(triggers)
-            return response
-
-        response = render(request, 'dashboard/partials/_pr_content.html', context)
-        patch_vary_headers(response, ['HX-Request'])
-        response['HX-Trigger'] = json.dumps(triggers)
-        return response
-
+        return render_list_partial(request, context, client)
     return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
 
@@ -730,7 +577,6 @@ def pr_list(request):
         request,
         fetch_prs=lambda c, repos, options: c.get_all_user_prs(repos, **options),
         active_tab='open',
-        tab_changed='my_prs',
     )
 
 
@@ -740,7 +586,6 @@ def merged_pr_list(request):
         request,
         fetch_prs=lambda c, repos, options: c.get_all_merged_prs(repos, **options),
         active_tab='merged',
-        tab_changed='merged',
     )
 
 
@@ -750,7 +595,6 @@ def author_pr_list(request):
         request,
         fetch_prs=lambda c, repos, options: c.get_all_user_prs(repos, **options),
         active_tab='author',
-        tab_changed='author_prs',
         author_required=True,
     )
 
@@ -761,7 +605,6 @@ def author_merged_pr_list(request):
         request,
         fetch_prs=lambda c, repos, options: c.get_all_merged_prs(repos, **options),
         active_tab='author_merged',
-        tab_changed='author_merged',
         author_required=True,
     )
 
@@ -772,7 +615,6 @@ def repo_pr_list(request, owner, repo):
         request,
         fetch_prs=lambda c, o, r, options: c.get_user_prs_for_repo(o, r, **options),
         active_tab='open',
-        tab_changed='my_prs',
         owner=owner,
         repo=repo,
     )
@@ -784,7 +626,6 @@ def repo_merged_pr_list(request, owner, repo):
         request,
         fetch_prs=lambda c, o, r, options: c.get_merged_prs_for_repo(o, r, **options),
         active_tab='merged',
-        tab_changed='merged',
         owner=owner,
         repo=repo,
     )
@@ -798,7 +639,6 @@ def review_requests_list(request):
             repos, **options
         ),
         active_tab='review_requests',
-        tab_changed='review_requests',
         post_filter=_exclude_own_prs,
         base_fetch_options={'include_all': True},
     )
@@ -820,118 +660,37 @@ def assigned_list(request):
         request,
         fetch_prs=lambda c, repos, options: c.get_all_assigned_prs(repos, **options),
         active_tab='assigned',
-        tab_changed='assigned',
     )
 
 
 def _issue_list_view(request, *, state, owner=None, repo=None):
     """Render assigned GitHub issues for the active repository profile."""
-    profile = request.repository_profile
-    repos = TrackedRepository.objects.filter(user=request.user, profile=profile)
-    current_repo = None
-    if owner and repo:
-        current_repo = get_object_or_404(
-            repos, owner=owner, name=repo
-        )
-
-    state = state if state in {'open', 'closed'} else 'open'
-    state_label = 'Assigned Issues' if state == 'open' else 'Closed Assigned Issues'
-    page_title = f'{state_label} - {current_repo.full_name}' if current_repo else state_label
-    page_title = f'{page_title} - PR Dashboard'
     user_prefs = _get_user_preferences(request.user)
-    open_url = reverse('dashboard:assigned_issues_list')
-    closed_url = reverse('dashboard:closed_assigned_issues_list')
-    if current_repo:
-        route_args = {'owner': current_repo.owner, 'repo': current_repo.name}
-        open_url = reverse('dashboard:repo_assigned_issues_list', kwargs=route_args)
-        closed_url = reverse('dashboard:repo_closed_assigned_issues_list', kwargs=route_args)
-
+    title = 'Closed Assigned Issues' if state == 'closed' else 'Assigned Issues'
+    context = list_context(request, user_prefs, 'issues', title, owner, repo)
+    context.update({'issue_page': True, 'issue_state': state})
     if request.headers.get('HX-Request') != 'true':
-        context = {
-            'repos': repos,
-            'current_repo': current_repo,
-            'active_tab': 'issues',
-            'issue_page': True,
-            'issue_state': state,
-            'issue_open_url': open_url,
-            'issue_closed_url': closed_url,
-            'has_issue_repositories': bool(current_repo or repos.filter(enabled=True).exists()),
-            'page_title': page_title,
-            'auto_refresh_enabled': user_prefs.is_auto_refresh_enabled_for_tab('issues'),
-            'auto_refresh_interval': user_prefs.get_auto_refresh_interval_seconds_for_tab('issues'),
-            'auto_refresh_interval_mins': user_prefs.get_auto_refresh_interval_for_tab('issues'),
-            'pr_counts': _cached_pr_counts(request.user, profile),
-            'current_url': request.path,
-            'defer_content_url': request.get_full_path(),
-        }
+        context['defer_content_url'] = request.get_full_path()
         return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
     client = GitHubClient(request.user)
+    current_repo = context['current_repo']
     repo_tuples = (
         [(current_repo.owner, current_repo.name)]
-        if current_repo else list(repos.filter(enabled=True).values_list('owner', 'name'))
+        if current_repo else list(context['repos'].filter(enabled=True).values_list('owner', 'name'))
     )
     issues = client.get_assigned_issues(repo_tuples, state=state)
-    page_size = user_prefs.pr_list_page_size
-    page_obj = None
-    if page_size:
-        paginator = Paginator(issues, page_size)
-        try:
-            page_number = int(request.GET.get('page', 1))
-        except (ValueError, TypeError):
-            page_number = 1
-        page_number = max(1, min(page_number, paginator.num_pages))
-        page_obj = paginator.page(page_number)
-        issues = page_obj.object_list
-
-    render_hash = _compute_issue_render_hash(
-        issues,
-        auto_refresh_enabled=user_prefs.is_auto_refresh_enabled_for_tab('issues'),
-        auto_refresh_interval=user_prefs.get_auto_refresh_interval_seconds_for_tab('issues'),
-        page_number=page_obj.number if page_obj else None,
-        render_path=request.get_full_path(),
-    )
-    context = {
+    context['total_count'] = len(issues)
+    issues, page_obj = paginate(request, issues, user_prefs.pr_list_page_size)
+    context.update({
         'issues': issues,
-        'repos': repos,
-        'current_repo': current_repo,
-        'active_tab': 'issues',
-        'issue_page': True,
-        'issue_state': state,
-        'issue_open_url': open_url,
-        'issue_closed_url': closed_url,
         'has_issue_repositories': bool(repo_tuples),
-        'current_url': request.path,
         'errors': client.errors,
         'warnings': client.warnings,
-        'auto_refresh_enabled': user_prefs.is_auto_refresh_enabled_for_tab('issues'),
-        'auto_refresh_interval': user_prefs.get_auto_refresh_interval_seconds_for_tab('issues'),
-        'auto_refresh_interval_mins': user_prefs.get_auto_refresh_interval_for_tab('issues'),
         'page_obj': page_obj,
-        'page_title': page_title,
-        'issue_render_hash': render_hash,
-        'defer_content_url': '',
-    }
-
-    triggers = {
-        'tabChanged': 'issues',
-        'issueStateChanged': state,
-        'pageTitle': page_title,
-        'repoChanged': current_repo.full_name if current_repo else '',
-        'refreshedAt': timezone.now().isoformat(),
-    }
-    triggers.update(client.get_notification_triggers())
-    is_auto_refresh_poll = request.headers.get('HX-Trigger') == 'auto-refresh-container'
-    if is_auto_refresh_poll and request.headers.get('X-PR-Render-Hash') == render_hash:
-        response = HttpResponse(status=204)
-        response['HX-Reswap'] = 'none'
-        response['HX-Trigger'] = json.dumps(triggers)
-        return response
-
-    response = render(request, 'dashboard/partials/_issue_content.html', context)
-    patch_vary_headers(response, ['HX-Request'])
-    response['HX-Trigger'] = json.dumps(triggers)
-    return response
+    })
+    context['issue_render_hash'] = list_render_hash(request, context, issues, has_repos=bool(repo_tuples))
+    return render_list_partial(request, context, client)
 
 
 @login_required
@@ -962,7 +721,6 @@ def repo_review_requests_list(request, owner, repo):
             o, r, **options
         ),
         active_tab='review_requests',
-        tab_changed='review_requests',
         owner=owner,
         repo=repo,
         post_filter=_exclude_own_prs,
@@ -994,7 +752,6 @@ def repo_assigned_list(request, owner, repo):
         request,
         fetch_prs=lambda c, o, r, options: c.get_assigned_prs_for_repo(o, r, **options),
         active_tab='assigned',
-        tab_changed='assigned',
         owner=owner,
         repo=repo,
     )
@@ -1016,7 +773,6 @@ def plugin_pr_list(request, plugin_id, name):
         request,
         fetch_prs=_PLUGIN_PAGE_FETCHERS[page['source']],
         active_tab=page['tab'],
-        tab_changed=page['tab'],
         post_filter=_exclude_own_prs,
         plugin_page=page,
     )
@@ -1042,6 +798,7 @@ def plugin_panel(request, plugin_id, name):
         'repos': TrackedRepository.objects.filter(user=request.user, profile=profile),
         'current_repo': None,
         'active_tab': panel['tab'],
+        'current_tab': panel['tab'],
         'plugin_panel': panel,
         'plugin_panel_html': mark_safe(response.content.decode(response.charset)),
         'pr_counts': _cached_pr_counts(request.user, profile),

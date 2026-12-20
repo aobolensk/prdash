@@ -1,9 +1,11 @@
 .prdash-tabs-bar {
+    --gutter: var(--dashboard-padding, 24px);
     display: flex;
     overflow-x: auto;
     overflow-y: hidden;
-    margin: -24px -24px 16px;
-    padding: 6px 24px 0;
+    margin: calc(-1 * var(--gutter));
+    margin-bottom: 16px;
+    padding: 6px var(--gutter) 0;
     border-bottom: 1px solid var(--color-border);
     background-color: var(--color-bg-secondary);
 }

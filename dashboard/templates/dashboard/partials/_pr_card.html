@@ -29,15 +29,7 @@
                     <a href="{{ pr.url }}" target="_blank" rel="noopener" class="pr-title">
                         {{ pr.title }}
                     </a>
-                    {% if pr.labels %}
-                        <div class="pr-labels-inline">
-                            {% for label in pr.labels %}
-                                <span class="pr-label" style="background-color: #{{ label.color }}; color: {% if label.color|is_light_color %}#000{% else %}#fff{% endif %};">
-                                    {{ label.name }}
-                                </span>
-                            {% endfor %}
-                        </div>
-                    {% endif %}
+                    {% include 'dashboard/partials/_labels.html' with labels=pr.labels %}
                 </div>
                 {% if not guest_mode or pr.has_diff_stats %}
                 <div class="pr-stats">
@@ -66,14 +58,12 @@
                     <span class="pr-ci-count">CI: {{ pr.ci_status.passed_count }}/{{ pr.ci_status.total_count }}</span>
                 {% endif %}
                 {% if not guest_mode %}{% plugin_slot 'pr_card.meta' pr=pr %}{% endif %}
-                {% if pr.review_status.comment_count > 0 %}
-                    <span class="pr-comments">&#128172; {{ pr.review_status.comment_count }}</span>
-                {% endif %}
+                {% include 'dashboard/partials/_comment_count.html' with count=pr.review_status.comment_count %}
                 {% if pr.review_status.state == 'changes_requested' %}
-                    <span class="pr-review pr-review-changes_requested">&#10007; Changes requested</span>
+                    <span class="pr-review pr-review-changes_requested">Changes requested</span>
                 {% endif %}
                 {% if pr.review_status.approval_count > 0 %}
-                    <span class="pr-review {% if pr.review_status.state == 'approved' and pr.review_status.review_decision != 'REVIEW_REQUIRED' %}pr-review-approved{% else %}pr-review-approved-partial{% endif %}" title="Approved by {{ pr.review_status.approvers|join:', ' }}">&#10003; Approved{% if pr.review_status.approval_count > 1 %} ({{ pr.review_status.approval_count }}){% endif %}</span>
+                    <span class="pr-review {% if pr.review_status.state == 'approved' and pr.review_status.review_decision != 'REVIEW_REQUIRED' %}pr-review-approved{% else %}pr-review-approved-partial{% endif %}" title="Approved by {{ pr.review_status.approvers|join:', ' }}">Approved{% if pr.review_status.approval_count > 1 %} ({{ pr.review_status.approval_count }}){% endif %}</span>
                 {% endif %}
                 {% if pr.draft %}
                     <span class="pr-draft">Draft</span>
@@ -95,7 +85,7 @@
                     </a>
                 {% endif %}
                 {% if pr.mergeable == 'CONFLICTING' %}
-                    <span class="pr-conflicts">&#9888; Conflicts</span>
+                    <span class="pr-conflicts">Conflicts</span>
                 {% endif %}
                 {% if not guest_mode %}{% plugin_slot 'pr_card.badges' pr=pr %}{% endif %}
                 {% if pr.stack or pr.linked_issues or pr.dependencies or pr.branch_name %}
@@ -142,7 +132,7 @@
                                    class="pr-branch-name">{{ pr.branch_name }}</a>
                                 <button class="btn-copy-branch" type="button"
                                         data-branch-name="{{ pr.branch_name }}"
-                                        title="Copy branch name">
+                                        title="Copy branch name" aria-label="Copy branch name">
                                     <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
                                         <path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"></path>
                                         <path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"></path>

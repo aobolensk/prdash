@@ -1,14 +1,21 @@
-{% if pr.ci_status.state == 'success' %}
-    &#10003;
-{% elif pr.ci_status.state == 'failure' or pr.ci_status.state == 'error' %}
-    &#10007;
-{% elif pr.ci_status.state == 'pending' %}
-    &#8987;
-{% else %}
-    &#8211;
-{% endif %}
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
+     stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    {% if pr.ci_status.state == 'success' %}
+        <path d="m3.5 8 3 3 6-6"/>
+    {% elif pr.ci_status.state == 'failure' or pr.ci_status.state == 'error' %}
+        <path d="m5 5 6 6m0-6-6 6"/>
+    {% elif pr.ci_status.state == 'pending' %}
+        <path d="M8 4v4l3 2"/>
+    {% else %}
+        <path d="M5 8h6"/>
+    {% endif %}
+</svg>
 {% if pr.ci_status.pending_approval %}
-    <span class="pr-ci-approval" aria-hidden="true">&#128274;</span>
+    <span class="pr-ci-approval" aria-hidden="true">
+        <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2.5" y="5" width="7" height="5" rx="1"/><path d="M4 5V3a2 2 0 0 1 4 0v2"/>
+        </svg>
+    </span>
 {% endif %}
 {% if pr.ci_status.checks_hidden %}
     <span class="pr-ci-hidden" aria-hidden="true">?</span>

@@ -1,0 +1,103 @@
+<div id="auto-refresh-container"
+     data-render-hash="{% if issue_page %}{{ issue_render_hash }}{% else %}{{ pr_render_hash }}{% endif %}"
+     hx-get="{{ current_url }}"
+     hx-include="{% if issue_page %}#issue-page-input{% else %}.filter-toolbar, #page-input{% endif %}"
+     hx-trigger="{% if auto_refresh_enabled %}every {{ auto_refresh_interval }}s, {% endif %}manualRefresh from:body"
+     hx-target="#pr-content"
+     hx-swap="innerHTML"
+     hx-indicator="#refresh-spinner"
+     hx-sync="#pr-content:abort" hx-disinherit="hx-sync">
+    <div class="content-header">
+        <div class="list-heading">
+            <h1>{% block heading %}{% endblock %}</h1>
+            {% if total_count is not None %}
+            <span class="list-count">{{ total_count }}</span>
+            {% endif %}
+            {% if current_repo %}<span class="list-repo">{{ current_repo.full_name }}</span>{% endif %}
+        </div>
+        <div class="refresh-wrapper">
+            {% if not pr_fetch and not defer_content_url %}
+            <span class="last-updated" data-updated="{% now 'c' %}">Updated just now</span>
+            {% endif %}
+            {% if not issue_page %}
+            <span class="stale-indicator" id="stale-indicator" {% if not stale_data %}hidden{% endif %}
+                  title="Could not confirm the latest state from GitHub. Showing the last known list">
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                     stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01"/>
+                </svg>
+                Stale
+            </span>
+            {% endif %}
+            {% if auto_refresh_enabled %}
+            <span class="auto-refresh-indicator" title="Auto-refresh every {{ auto_refresh_interval_mins }} min">
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
+                     stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+                </svg>
+                {{ auto_refresh_interval_mins }}m
+            </span>
+            {% endif %}
+            <span class="refresh-spinner htmx-indicator" id="refresh-spinner"></span>
+            {% if not issue_page %}
+            <button type="button" class="btn btn-secondary btn-icon-square" id="pr-search-toggle"
+                    title="Search PRs (`)" aria-label="Search PRs" aria-controls="pr-search-bar" aria-expanded="false">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                     stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>
+                </svg>
+                <span>Search</span>
+            </button>
+            {% endif %}
+            <button type="button" class="btn btn-secondary btn-icon-square" id="pr-refresh-btn"
+                    title="Refresh (R)" aria-label="Refresh">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                     stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M3 14l3 4a8.5 8.5 0 0 0 14-3"/>
+                </svg>
+            </button>
+        </div>
+    </div>
+
+    {% if pr_fetch %}{% include 'dashboard/partials/_pr_fetch_bar.html' %}{% endif %}
+
+    <div class="filter-toolbar" hx-sync="#pr-content:replace">
+        {% if state_links %}
+        <nav class="tab-navigation" aria-label="{% if issue_page %}Issue{% else %}Pull request{% endif %} state">
+            {% for label, url in state_links %}
+            <a href="{{ url }}{% if state_query %}?{{ state_query }}{% endif %}"
+               class="tab{% if current_url == url %} active{% endif %}"
+               {% if current_url == url %}aria-current="page"{% endif %}
+               hx-get="{{ url }}" hx-include=".filter-toolbar" hx-push-url="true">{{ label }}</a>
+            {% endfor %}
+        </nav>
+        {% endif %}
+        {% block filters %}{% endblock %}
+    </div>
+
+    {% if defer_content_url %}
+    <div hx-get="{{ defer_content_url }}" hx-trigger="load" hx-include="unset" hx-sync="#pr-content:abort">
+        <div class="pr-loading" role="status">
+            <div class="loading-spinner"></div>
+            <span>Loading {% if issue_page %}issues{% else %}pull requests{% endif %}...</span>
+        </div>
+        <div class="pr-list" aria-hidden="true">
+            {% for row in '123' %}
+            <div class="pr-card pr-skeleton-card">
+                <div class="pr-skeleton pr-skeleton-title"></div>
+                <div class="pr-skeleton pr-skeleton-meta"></div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% else %}
+        {% block results %}{% endblock %}
+        {% if total_count and page_obj %}
+            {% if issue_page %}
+                {% include 'dashboard/partials/_pagination.html' with input_id='issue-page-input' label='Issue page number' %}
+            {% else %}
+                {% include 'dashboard/partials/_pagination.html' with input_id='page-input' label='Page number' %}
+            {% endif %}
+        {% endif %}
+    {% endif %}
+</div>

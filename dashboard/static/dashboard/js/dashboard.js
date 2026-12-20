@@ -77,11 +77,118 @@ function markPrCardRead(card) {
     }
 }
 
-function repoTabUrl(repoLink, tab, dashboard) {
-    const key = tab === 'issues' && dashboard.dataset.currentIssueState === 'closed'
-        ? 'issues-closed'
-        : tab;
-    return repoLink.getAttribute('data-url-' + key);
+function syncNavigation(layout) {
+    const { currentTab, currentRepo, currentIssueState } = layout.dataset;
+    const sidebarTab = { merged: 'my_prs', author: 'author_prs', author_merged: 'author_prs' }[currentTab] || currentTab;
+    const repoTab = currentTab === 'issues' && currentIssueState === 'closed' ? 'issues-closed' : currentTab;
+    let selectedRepo;
+
+    function updateLink(link, active, url) {
+        link.classList.toggle('active', active);
+        if (active) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+        link.setAttribute('href', url);
+    }
+
+    layout.querySelectorAll('.repo-link[data-repo]').forEach(link => {
+        const active = link.dataset.repo === currentRepo;
+        if (active) selectedRepo = link;
+        updateLink(link, active, link.getAttribute('data-url-' + repoTab) || link.getAttribute('data-url-my_prs'));
+    });
+    layout.querySelectorAll('.sidebar-link[data-tab]').forEach(link => {
+        const active = link.dataset.tab === sidebarTab;
+        // Selecting the current view again clears the repository scope.
+        const scoped = !active && selectedRepo?.getAttribute('data-url-' + link.dataset.tab);
+        updateLink(link, active, scoped || link.dataset.urlAll);
+    });
+}
+
+function initSidebar(layout) {
+    const toggle = document.getElementById('sidebar-toggle');
+    const mobile = window.matchMedia('(max-width: 768px)');
+
+    function setCollapsed(collapsed) {
+        layout.classList.toggle('sidebar-collapsed', collapsed);
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+        toggle.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+        toggle.setAttribute('aria-label', toggle.title);
+    }
+
+    function resetSidebar() {
+        setCollapsed(mobile.matches || localStorage.getItem('sidebarCollapsed') === 'true');
+    }
+
+    resetSidebar();
+    mobile.addEventListener('change', resetSidebar);
+    toggle.addEventListener('click', () => {
+        const collapsed = !layout.classList.contains('sidebar-collapsed');
+        setCollapsed(collapsed);
+        if (!mobile.matches) localStorage.setItem('sidebarCollapsed', String(collapsed));
+    });
+    document.addEventListener('keydown', event => {
+        if (event.defaultPrevented) return;
+        if (event.key === 'Escape' && mobile.matches && !layout.classList.contains('sidebar-collapsed')) {
+            event.preventDefault();
+            setCollapsed(true);
+            toggle.focus();
+        }
+    });
+    layout.querySelectorAll('.sidebar-link').forEach(link => {
+        const label = link.querySelector('.sidebar-label');
+        function positionLabel() {
+            if (!layout.classList.contains('sidebar-collapsed')) return;
+            const rect = link.getBoundingClientRect();
+            label.style.left = (rect.right + 12) + 'px';
+            label.style.top = (rect.top + rect.height / 2) + 'px';
+        }
+        link.addEventListener('mouseenter', positionLabel);
+        link.addEventListener('focus', positionLabel);
+    });
+    if (!document.getElementById('pr-content')) return;
+
+    // The tabs plugin can handle a sidebar click before it reaches HTMX.
+    window.addEventListener('click', event => {
+        if (!mobile.matches || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (event.target.closest('.sidebar-link, .repo-link')) {
+            setCollapsed(true);
+            toggle.focus();
+        }
+    }, true);
+
+    document.body.addEventListener('tabChanged', ({ detail }) => {
+        layout.dataset.currentTab = detail.value;
+    });
+    document.body.addEventListener('repoChanged', ({ detail }) => {
+        layout.dataset.currentRepo = detail.value;
+    });
+    document.body.addEventListener('issueStateChanged', ({ detail }) => {
+        layout.dataset.currentIssueState = detail.value;
+    });
+    document.body.addEventListener('pageTitle', ({ detail }) => {
+        document.title = detail.value;
+    });
+
+    // History replaces just the list. Keep the live search editors and sidebar outside the snapshot.
+    htmx.config.refreshOnHistoryMiss = true;
+    function rememberView() {
+        const list = document.getElementById('pr-content');
+        Object.assign(list.dataset, layout.dataset, { pageTitle: document.title });
+        syncNavigation(layout);
+    }
+    rememberView();
+    document.body.addEventListener('htmx:afterSwap', ({ detail }) => {
+        if (detail.target.id === 'repo-list') syncNavigation(layout);
+        if (detail.target.id !== 'pr-content') return;
+        rememberView();
+    });
+    document.body.addEventListener('htmx:historyRestore', () => {
+        const { currentTab, currentRepo, currentIssueState, pageTitle } = document.getElementById('pr-content').dataset;
+        Object.assign(layout.dataset, { currentTab, currentRepo, currentIssueState });
+        document.title = pageTitle;
+        syncNavigation(layout);
+        syncPrSearchState();
+        bindPrFetchBar();
+    });
 }
 
 document.addEventListener('click', function(event) {
@@ -1019,7 +1126,7 @@ function applyPrSearch() {
     const content = document.getElementById('pr-content');
     if (!bar || !input || !content) return;
 
-    const cards = content.querySelectorAll('.pr-card');
+    const cards = content.querySelectorAll('.pr-card[data-search]');
     const active = !bar.hidden;
     const groups = active ? prSearchGroups.map(function(group) {
         return { include: prFieldTokens(group.include), exclude: prFieldTokens(group.exclude) };
@@ -1079,6 +1186,7 @@ function applyPrSearch() {
 function syncPrSearchState() {
     const bar = document.getElementById('pr-search-bar');
     const toggle = document.getElementById('pr-search-toggle');
+    if (bar && !toggle) bar.hidden = true;
     if (bar && toggle) {
         toggle.classList.toggle('active', !bar.hidden);
         toggle.setAttribute('aria-expanded', String(!bar.hidden));
@@ -1101,6 +1209,7 @@ function togglePrSearch(forceOpen) {
         const field = prSearchGroups.length ? prSearchGroups[0].include : null;
         if (field) prFocusEditor(field, true); else input.focus();
     } else {
+        if (bar.contains(document.activeElement)) toggle?.focus();
         prSearchGroups.forEach(function(group) {
             prHideSuggestions(group.include);
             prHideSuggestions(group.exclude);
@@ -1493,44 +1602,10 @@ document.addEventListener('DOMContentLoaded', function() {
         if (e.key === 'theme') applySavedTheme();
     });
 
-    // Sidebar collapse toggle
-    const dashboardLayout = document.getElementById('dashboard-layout');
-    const sidebarToggle = document.getElementById('sidebar-toggle');
+    const layout = document.getElementById('dashboard-layout');
+    if (layout) initSidebar(layout);
 
-    if (dashboardLayout) {
-        if (localStorage.getItem('sidebarCollapsed') === 'true') {
-            dashboardLayout.classList.add('sidebar-collapsed');
-        }
-    }
-
-    if (sidebarToggle && dashboardLayout) {
-        sidebarToggle.addEventListener('click', () => {
-            const collapsed = dashboardLayout.classList.toggle('sidebar-collapsed');
-            localStorage.setItem('sidebarCollapsed', collapsed);
-            sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
-            sidebarToggle.setAttribute('title', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
-        });
-    }
-
-    // Position collapsed sidebar tooltips relative to the viewport, since the
-    // sidebar's own overflow-y:auto clips any absolutely-positioned overflow.
-    document.querySelectorAll('.sidebar-link').forEach(function(link) {
-        const label = link.querySelector('.sidebar-label');
-        if (!label) {
-            return;
-        }
-        link.addEventListener('mouseenter', () => {
-            const rect = link.getBoundingClientRect();
-            label.style.left = (rect.right + 12) + 'px';
-            label.style.top = (rect.top + rect.height / 2) + 'px';
-        });
-    });
-
-    // HTMX swap fix: ensure content stays after swap
     document.body.addEventListener('htmx:afterSwap', function(evt) {
-        if (evt.detail.target.innerHTML.length === 0 && evt.detail.xhr && evt.detail.xhr.responseText.length > 0) {
-            evt.detail.target.innerHTML = evt.detail.xhr.responseText;
-        }
         formatTimestampTitles(evt.detail.target);
         const pluginSettingsForm = evt.detail.target.matches
             && evt.detail.target.matches('.plugin-settings-form')
@@ -1578,11 +1653,6 @@ document.addEventListener('DOMContentLoaded', function() {
         const copyButton = evt.target.closest('.btn-copy-branch');
         if (copyButton) copyBranchName(copyButton.dataset.branchName);
     });
-
-    // Browser back/forward restores a cached #pr-content snapshot (with any
-    // baked-in highlights/hidden cards) without firing afterSwap, so
-    // reconcile the search state here too.
-    document.body.addEventListener('htmx:historyRestore', syncPrSearchState);
 
     // A poll can confirm data is current without a swap (skipped render on
     // a cache hit), so the "Updated X ago" timestamp needs its own signal.
@@ -1673,61 +1743,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     });
 
-    document.body.addEventListener('tabChanged', function(evt) {
-        const activeTab = evt.detail.value || evt.detail;
-        const dashboard = document.getElementById('dashboard-layout');
-        if (dashboard) {
-            dashboard.dataset.currentTab = activeTab;
-        }
-        if (activeTab === 'issues') {
-            const searchBar = document.getElementById('pr-search-bar');
-            const searchToggle = document.getElementById('pr-search-toggle');
-            if (searchBar) searchBar.hidden = true;
-            if (searchToggle) searchToggle.setAttribute('aria-expanded', 'false');
-        }
-        // Map sub-tabs to their parent sidebar tabs
-        let sidebarTab = activeTab;
-        if (activeTab === 'merged') {
-            sidebarTab = 'my_prs';
-        } else if (activeTab === 'author_prs' || activeTab === 'author_merged') {
-            sidebarTab = 'author_prs';
-        }
-        const sidebarLinks = document.querySelectorAll('.sidebar-link[data-tab]');
-        sidebarLinks.forEach(link => {
-            link.classList.remove('active');
-            if (link.dataset.tab === sidebarTab) {
-                link.classList.add('active');
-            }
-        });
-    });
-
-    document.body.addEventListener('pageTitle', function(evt) {
-        document.title = evt.detail.value || evt.detail;
-    });
-
-    document.body.addEventListener('repoChanged', function(evt) {
-        const currentRepo = evt.detail.value ?? evt.detail;
-        const dashboard = document.getElementById('dashboard-layout');
-        if (dashboard) {
-            dashboard.dataset.currentRepo = currentRepo;
-        }
-        // Update repo link active state
-        const repoLinks = document.querySelectorAll('.repo-link[data-repo]');
-        repoLinks.forEach(link => {
-            link.classList.remove('active');
-            if (link.dataset.repo === currentRepo) {
-                link.classList.add('active');
-            }
-        });
-    });
-
-    document.body.addEventListener('issueStateChanged', function(evt) {
-        const dashboard = document.getElementById('dashboard-layout');
-        if (dashboard) {
-            dashboard.dataset.currentIssueState = evt.detail.value || evt.detail;
-        }
-    });
-
     document.body.addEventListener('repoToggled', function() {
         if (document.getElementById('pr-fetch-bar')) {
             // Only re-render a fetch-on-demand page, fetching stays an explicit request.
@@ -1754,95 +1769,8 @@ document.addEventListener('DOMContentLoaded', function() {
             evt.detail.headers['X-PR-Suggestions-Hash'] = elt.firstElementChild.dataset.renderHash;
         }
 
-        const dashboard = document.getElementById('dashboard-layout');
-        if (!dashboard) return;
-
-        // Handle repo link clicks - use current tab's URL
-        if (elt.classList.contains('repo-link') && elt.dataset.repo) {
-            let currentTab = dashboard.dataset.currentTab || 'my_prs';
-            const url = repoTabUrl(elt, currentTab, dashboard);
-            if (url) {
-                evt.detail.path = url;
-            }
-        }
-
-        // Handle tab link clicks - use current repo's URL if one is selected
-        // BUT if clicking the already active tab, clear the repo filter
-        if (elt.classList.contains('sidebar-link') && elt.dataset.tab) {
-            const currentRepo = dashboard.dataset.currentRepo;
-            const currentTab = dashboard.dataset.currentTab || 'my_prs';
-            const clickedTab = elt.dataset.tab;
-
-            // Map current tab to sidebar tab for comparison
-            let currentSidebarTab = currentTab;
-            if (currentTab === 'merged') currentSidebarTab = 'my_prs';
-            else if (currentTab === 'author_merged') currentSidebarTab = 'author_prs';
-
-            // If clicking the same tab we're on, clear repo filter (use "all" URL)
-            if (currentRepo && clickedTab === currentSidebarTab) {
-                const url = elt.dataset.urlAll;
-                if (url) {
-                    evt.detail.path = url;
-                }
-            } else if (currentRepo) {
-                // Different tab, keep repo filter
-                const repoLink = document.querySelector('.repo-link[data-repo="' + currentRepo + '"]');
-                if (repoLink) {
-                    const url = repoTabUrl(repoLink, clickedTab, dashboard);
-                    if (url) {
-                        evt.detail.path = url;
-                    }
-                }
-            }
-        }
-    });
-
-    // Also update hx-push-url to match the new path
-    document.body.addEventListener('htmx:beforeRequest', function(evt) {
-        const elt = evt.detail.elt;
-        const dashboard = document.getElementById('dashboard-layout');
-        if (!dashboard) return;
-
-        if (elt.classList.contains('repo-link') && elt.dataset.repo) {
-            let currentTab = dashboard.dataset.currentTab || 'my_prs';
-            const url = repoTabUrl(elt, currentTab, dashboard);
-            if (url) {
-                elt.href = url;
-            }
-        }
-
-        if (elt.classList.contains('sidebar-link') && elt.dataset.tab) {
-            const currentRepo = dashboard.dataset.currentRepo;
-            const currentTab = dashboard.dataset.currentTab || 'my_prs';
-            const clickedTab = elt.dataset.tab;
-
-            // Map current tab to sidebar tab for comparison
-            let currentSidebarTab = currentTab;
-            if (currentTab === 'merged') currentSidebarTab = 'my_prs';
-            else if (currentTab === 'author_merged') currentSidebarTab = 'author_prs';
-
-            // If clicking the same tab we're on, clear repo filter (use "all" URL)
-            if (currentRepo && clickedTab === currentSidebarTab) {
-                const url = elt.dataset.urlAll;
-                if (url) {
-                    elt.href = url;
-                }
-            } else if (currentRepo) {
-                // Different tab, keep repo filter
-                const repoLink = document.querySelector('.repo-link[data-repo="' + currentRepo + '"]');
-                if (repoLink) {
-                    const url = repoTabUrl(repoLink, clickedTab, dashboard);
-                    if (url) {
-                        elt.href = url;
-                    }
-                }
-            } else {
-                // No repo selected, use the "all" URL
-                const url = elt.dataset.urlAll;
-                if (url) {
-                    elt.href = url;
-                }
-            }
+        if (elt.matches('.repo-link[data-repo], .sidebar-link[data-tab]')) {
+            evt.detail.path = elt.getAttribute('href');
         }
     });
 
@@ -1873,43 +1801,21 @@ document.addEventListener('DOMContentLoaded', function() {
     document.body.addEventListener('htmx:sendError', showLoadFailure);
 
     document.addEventListener('keydown', function(evt) {
-        if (evt.key === 'Enter' && !evt.isComposing && evt.target.id === 'author-picker-input') {
-            evt.preventDefault();
-            evt.target.form.requestSubmit();
-            return;
-        }
+        if (evt.defaultPrevented || evt.isComposing || evt.ctrlKey || evt.metaKey || evt.altKey) return;
         if (evt.key === 'Escape') {
             const bar = document.getElementById('pr-search-bar');
             if (bar && !bar.hidden) {
                 evt.preventDefault();
                 togglePrSearch(false);
-                return;
             }
-        }
-        // Backtick toggles search open/closed from anywhere except while
-        // typing in a field (there the character types normally).
-        if (evt.key === '`' && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
-            const inField = evt.target.tagName === 'INPUT' || evt.target.tagName === 'TEXTAREA' || evt.target.tagName === 'SELECT' || evt.target.isContentEditable;
-            if (!inField && document.getElementById('pr-search-bar')) {
-                evt.preventDefault();
-                togglePrSearch();
-                return;
-            }
-        }
-        if (evt.target.tagName === 'INPUT' || evt.target.tagName === 'TEXTAREA') {
             return;
         }
-        if (evt.ctrlKey || evt.metaKey) {
-            return;
-        }
-        if (evt.key === 'r' || evt.key === 'R') {
-            if (isRefreshInProgress) {
-                return;
-            }
-            const refreshBtn = document.getElementById('pr-refresh-btn');
-            if (refreshBtn) {
-                refreshBtn.click();
-            }
+        if (evt.target.matches('input, textarea, select') || evt.target.isContentEditable) return;
+        if (evt.key === '`' && document.getElementById('pr-search-toggle')) {
+            evt.preventDefault();
+            togglePrSearch();
+        } else if (evt.key.toLowerCase() === 'r' && !evt.repeat && !isRefreshInProgress) {
+            document.getElementById('pr-refresh-btn')?.click();
         }
     });
 });

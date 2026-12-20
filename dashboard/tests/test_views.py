@@ -9,7 +9,7 @@ from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from dashboard.github_client import CIStatus, PullRequestInfo, ReviewStatus
+from dashboard.github_client import CIStatus, IssueInfo, PullRequestInfo, ReviewStatus
 from dashboard.models import PersonalAccessToken, TrackedRepository, UserPreferences
 from dashboard import views
 from dashboard.views import _parse_repo_input
@@ -440,6 +440,78 @@ class HTMXResponseTests(TestCase):
         self.assertEqual(response.status_code, 200)
         mock_client.get_all_merged_prs.assert_called_once_with([], author='octocat')
         self.assertContains(response, 'class="tab active"')
+        self.assertContains(response, 'href="/prs/by-author/?author=octocat"')
+
+    @patch('dashboard.views.GitHubClient')
+    def test_merged_repo_shell_preserves_view_and_scope(self, github):
+        TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
+        github.return_value.get_username.return_value = 'testuser'
+        url = reverse('dashboard:repo_merged_pr_list', args=['owner', 'repo'])
+        response = self.client.get(url, {'page': 2})
+
+        github.return_value.get_merged_prs_for_repo.assert_not_called()
+        self.assertContains(response, 'data-current-tab="merged"')
+        self.assertContains(response, 'data-current-repo="owner/repo"')
+        self.assertContains(response, f'hx-get="{url}?page=2" hx-trigger="load"')
+        self.assertContains(response, 'href="/prs/" class="sidebar-link active"')
+        self.assertContains(response, 'href="/issues/owner/repo/" class="sidebar-link"')
+
+    @patch('dashboard.views.GitHubClient')
+    def test_repo_issue_navigation_keeps_state_and_refresh_settings(self, github):
+        TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
+        UserPreferences.objects.create(user=self.user, auto_refresh_issues=True, auto_refresh_interval_issues=2)
+        url = reverse('dashboard:repo_closed_assigned_issues_list', args=['owner', 'repo'])
+        shell = self.client.get(url)
+        github.assert_not_called()
+        self.assertContains(shell, 'data-current-issue-state="closed"')
+        self.assertContains(shell, 'href="/issues/owner/repo/"')
+        self.assertContains(shell, f'hx-get="{url}" hx-trigger="load"')
+
+        client = github.return_value
+        client.get_assigned_issues.return_value = []
+        client.get_notification_triggers.return_value = {}
+        response = self.client.get(url, HTTP_HX_REQUEST='true')
+        client.get_assigned_issues.assert_called_once_with([('owner', 'repo')], state='closed')
+        self.assertContains(response, 'No closed assigned issues found.')
+        self.assertContains(response, 'hx-trigger="every 120s, manualRefresh from:body"')
+        self.assertNotContains(response, 'id="pr-search-toggle"')
+        triggers = json.loads(response['HX-Trigger'])
+        self.assertEqual(triggers['repoChanged'], 'owner/repo')
+        self.assertEqual(triggers['issueStateChanged'], 'closed')
+        self.assertEqual(triggers['tabChanged'], 'issues')
+
+    @patch('dashboard.views.GitHubClient')
+    def test_poll_updates_pagination_when_only_the_next_page_changes(self, github):
+        TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
+        UserPreferences.objects.create(user=self.user, pr_list_page_size=1)
+        client = github.return_value
+        client.get_notification_triggers.return_value = {}
+        now = timezone.now()
+        issues = [
+            IssueInfo(
+                number=i, title=f'Issue {i}', url=f'https://github.com/owner/repo/issues/{i}',
+                repo_owner='owner', repo_name='repo', author='alice', author_avatar='',
+                state='open', created_at=now, updated_at=now,
+            )
+            for i in [1, 2]
+        ]
+        client.get_assigned_issues.return_value = issues[:1]
+        url = reverse('dashboard:assigned_issues_list')
+        headers = {'HX-Request': 'true', 'HX-Trigger': 'auto-refresh-container'}
+        first = self.client.get(url, headers=headers)
+        self.assertNotContains(first, 'class="pagination"')
+        headers['X-PR-Render-Hash'] = first.context['issue_render_hash']
+        self.assertEqual(self.client.get(url, headers=headers).status_code, 204)
+
+        client.get_assigned_issues.return_value = issues
+        updated = self.client.get(url, headers=headers)
+        self.assertContains(updated, 'Issue 1')
+        self.assertNotContains(updated, 'Issue 2')
+        self.assertContains(updated, 'href="/issues/?page=2"')
+        self.assertContains(updated, 'id="issue-page-input"', count=1)
+        last = self.client.get(url, {'page': 99}, headers=headers)
+        self.assertContains(last, 'Issue 2')
+        self.assertEqual(last.context['page_obj'].number, 2)
 
     @patch('dashboard.views.GitHubClient')
     def test_pr_list_pagination_has_single_direct_page_input(self, mock_github_client):

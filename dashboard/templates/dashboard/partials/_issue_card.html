@@ -15,15 +15,7 @@
                     <a href="{{ issue.url }}" target="_blank" rel="noopener" class="pr-title">
                         {{ issue.title }}
                     </a>
-                    {% if issue.labels %}
-                        <div class="pr-labels-inline">
-                            {% for label in issue.labels %}
-                                <span class="pr-label" style="background-color: #{{ label.color }}; color: {% if label.color|is_light_color %}#000{% else %}#fff{% endif %};">
-                                    {{ label.name }}
-                                </span>
-                            {% endfor %}
-                        </div>
-                    {% endif %}
+                    {% include 'dashboard/partials/_labels.html' with labels=issue.labels %}
                 </div>
             </div>
             <div class="pr-meta">
@@ -39,9 +31,7 @@
                 {% else %}
                     <span class="pr-time" data-timestamp="{{ issue.updated_at|date:'c' }}" data-time-prefix="updated">updated {{ issue.updated_at|time_ago }}</span>
                 {% endif %}
-                {% if issue.comment_count %}
-                    <span class="pr-comments">{{ issue.comment_count }} comments</span>
-                {% endif %}
+                {% include 'dashboard/partials/_comment_count.html' with count=issue.comment_count %}
                 {% if issue.milestone %}
                     <span class="issue-milestone">{{ issue.milestone }}</span>
                 {% endif %}
