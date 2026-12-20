@@ -21,7 +21,6 @@ import json
 import logging
 from mimetypes import guess_type
 import re
-import requests
 import threading
 from urllib.parse import quote
 
@@ -41,6 +40,7 @@ from .middleware import (
     browser_key_hash,
 )
 from .github_client import GitHubClient
+from .github_transport import validate_token
 from .guest_service import enrich_guest_pull_requests, fetch_guest_dashboard_pull_requests
 from .listing import list_context, list_render_hash, paginate, render_list_partial, sidebar_links
 from .plugin_manager import plugin_manager
@@ -67,7 +67,7 @@ _pr_fetch_jobs_lock = threading.Lock()
 def _invalidate_pr_results_cache(user):
     """Bump the PR results cache generation so stale fallback data is no longer served."""
     key = f"pr_results_gen:{user.id}"
-    cache.add(key, 0)
+    cache.add(key, 0, timeout=None)
     cache.incr(key)
 
 
@@ -482,8 +482,7 @@ def _pr_list_view(request, *, fetch_prs, active_tab,
         if cached_prs is not None:
             prs = cached_prs
             stale_data = True
-    elif not fetch_had_issues:
-        # Only a fully clean fetch is trustworthy enough to become the new fallback.
+    else:
         cache.set(results_cache_key, prs, PR_RESULTS_CACHE_TTL)
 
     if post_filter_factory:
@@ -499,7 +498,10 @@ def _pr_list_view(request, *, fetch_prs, active_tab,
         request,
     )
 
-    if active_tab in ('open', 'review_requests', 'assigned') and not current_repo and not query.affects_count:
+    if (
+        active_tab in ('open', 'review_requests', 'assigned')
+        and not current_repo and not query.affects_count and not fetch_had_issues
+    ):
         cache.set(f"pr_count:{request.user.id}:{profile.id}:{context['current_tab']}", len(prs), PR_COUNT_CACHE_TTL)
 
     unread_tracking_enabled = user_prefs.highlight_unread_prs
@@ -1067,19 +1069,7 @@ def save_pat(request):
         PersonalAccessToken.objects.filter(user=request.user).delete()
         pat = None
     else:
-        headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}
-        error = None
-        try:
-            resp = requests.get('https://api.github.com/user', headers=headers, timeout=10)
-            if resp.status_code == 401:
-                error = 'Invalid token: Bad credentials'
-            elif resp.status_code == 403:
-                fallback = requests.get('https://api.github.com/rate_limit', headers=headers, timeout=10)
-                if fallback.status_code != 200:
-                    error = f'Invalid token: HTTP {fallback.status_code}'
-        except requests.RequestException as e:
-            error = f'Failed to validate token: {e}'
-
+        error = validate_token(token)
         if error:
             pat = PersonalAccessToken.objects.filter(user=request.user).first()
             return render(request, 'dashboard/partials/_pat_form.html', {'pat': pat, 'error': error})
@@ -1089,6 +1079,7 @@ def save_pat(request):
             defaults={'token': token}
         )
 
+    cache.delete(f'github_username:{request.user.id}')
     _invalidate_pr_results_cache(request.user)
     context = {'pat': pat, 'success': True}
     return render(request, 'dashboard/partials/_pat_form.html', context)
@@ -1099,6 +1090,7 @@ def save_pat(request):
 def delete_pat(request):
     """Delete Personal Access Token."""
     PersonalAccessToken.objects.filter(user=request.user).delete()
+    cache.delete(f'github_username:{request.user.id}')
     _invalidate_pr_results_cache(request.user)
     context = {'pat': None, 'deleted': True}
     return render(request, 'dashboard/partials/_pat_form.html', context)

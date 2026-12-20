@@ -6,12 +6,11 @@ from datetime import timedelta
 from time import time
 from urllib.parse import quote
 
-import requests
 from django.core.cache import cache
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from prdash.plugin_api import GITHUB_API_VERSION
+from .github_transport import GitHubError
 
 
 PUSH_WINDOW = timedelta(minutes=15)
@@ -50,15 +49,9 @@ def _recent_pushes(activities, username, since):
 
 
 class _GitHubActivityAPI:
-    def __init__(self, session, user_id, token):
-        self.session = session
-        self.session.headers.update({
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': GITHUB_API_VERSION,
-        })
-        self.cache_prefix = f'pr-suggestions:{user_id}:{hashlib.sha256(token.encode()).hexdigest()}'
-        self.rate_limit_key = f'{self.cache_prefix}:rate-limited'
+    def __init__(self, transport, user_id):
+        self.transport = transport
+        self.cache_prefix = f'pr-suggestions:{user_id}:{transport.credential_key}'
         self.remaining = 12
 
     def cache_key(self, *parts):
@@ -66,20 +59,14 @@ class _GitHubActivityAPI:
         return f'{self.cache_prefix}:{digest}'
 
     def get(self, path, **kwargs):
-        if self.remaining <= 0 or cache.get(self.rate_limit_key):
+        if self.remaining <= 0:
             return None
         self.remaining -= 1
         try:
-            response = self.session.get(f'https://api.github.com/{path}', timeout=4, **kwargs)
-        except requests.RequestException:
+            return self.transport.get(path, timeout=4, **kwargs)
+        except GitHubError:
             self.remaining = 0
             return None
-        if response.status_code == 429 or (
-            response.status_code == 403
-            and (response.headers.get('Retry-After') or response.headers.get('X-RateLimit-Remaining') == '0')
-        ):
-            cache.set(self.rate_limit_key, True, _poll_delay(response.headers.get('Retry-After')))
-        return response
 
     def _refresh_activity(self, key, repo, username, etag, activities):
         poll_key = f'{key}:poll'
@@ -101,7 +88,7 @@ class _GitHubActivityAPI:
                 if isinstance(payload, list):
                     activities = payload
                     etag = response.headers.get('ETag', '')
-            elif response.status_code in (401, 403, 404) and not cache.get(self.rate_limit_key):
+            elif response.status_code in (401, 403, 404):
                 etag, activities = '', []
         cache.set(key, (time() + delay, etag, activities), SNAPSHOT_CACHE_TTL)
         cache.set(poll_key, True, delay)
@@ -116,7 +103,7 @@ class _GitHubActivityAPI:
         for repo in pending:
             key = keys[repo]
             due, etag, activities = snapshots.get(key, (0, '', []))
-            if due <= now and self.remaining > 6 and not cache.get(self.rate_limit_key):
+            if due <= now and self.remaining > 6 and not self.transport.limited('core'):
                 activities = self._refresh_activity(key, repo, username, etag, activities)
             yield repo, activities
 
@@ -147,7 +134,7 @@ def _is_saml_blocked_parent(error):
     )
 
 
-def _owned_forks(api, username, token, post_graphql):
+def _owned_forks(api, username, post_graphql):
     key = api.cache_key('owned-forks', username)
     cached = cache.get(key, [])
     if not cache.add(f'{key}:poll', True, FORK_CACHE_TTL):
@@ -167,7 +154,7 @@ def _owned_forks(api, username, token, post_graphql):
                     }}
                 }}
             }}
-        ''', token=token, operation='Repository fork discovery', max_attempts=1, ignore_error=_is_saml_blocked_parent)
+        ''', operation='Repository fork discovery', max_attempts=1, ignore_error=_is_saml_blocked_parent)
         if not response or response.get('errors'):
             return cached
         viewer = (response.get('data') or {}).get('viewer') or {}
@@ -236,24 +223,23 @@ def _suggestion(api, repository, branch, head, enabled_repos):
     }
 
 
-def find_pr_suggestions(user_id, username, token, enabled_repos, post_graphql):
-    if not username or not token or not enabled_repos:
+def find_pr_suggestions(user_id, username, transport, enabled_repos, post_graphql):
+    if not username or not enabled_repos:
         return []
     since = timezone.now() - PUSH_WINDOW
     username = username.lower()
     enabled_repos = {repo.lower() for repo in enabled_repos}
-    with requests.Session() as session:
-        api = _GitHubActivityAPI(session, user_id, token)
-        forks = _owned_forks(api, username, token, post_graphql)
-        repositories = _repositories_to_poll(api, enabled_repos, forks)
-        pushes = [
-            (pushed_at, repo, branch, head)
-            for repo, activities in api.activities_by_repo(repositories, username)
-            for pushed_at, branch, head in _recent_pushes(activities, username, since)
-        ]
-        suggestions = []
-        for _, repository, branch, head in sorted(pushes, reverse=True):
-            suggestion = _suggestion(api, repository, branch, head, enabled_repos)
-            if suggestion:
-                suggestions.append(suggestion)
+    api = _GitHubActivityAPI(transport, user_id)
+    forks = _owned_forks(api, username, post_graphql)
+    repositories = _repositories_to_poll(api, enabled_repos, forks)
+    pushes = [
+        (pushed_at, repo, branch, head)
+        for repo, activities in api.activities_by_repo(repositories, username)
+        for pushed_at, branch, head in _recent_pushes(activities, username, since)
+    ]
+    suggestions = []
+    for _, repository, branch, head in sorted(pushes, reverse=True):
+        suggestion = _suggestion(api, repository, branch, head, enabled_repos)
+        if suggestion:
+            suggestions.append(suggestion)
     return suggestions

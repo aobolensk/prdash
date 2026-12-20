@@ -1,40 +1,34 @@
 """GitHub API client for fetching PR information."""
 import json
 import logging
-import random
 import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import partial
+from functools import cached_property
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
-import requests
 from allauth.socialaccount.models import SocialAccount
 from django.core.cache import cache
-from github import RateLimitExceededException
-from urllib3.exceptions import MaxRetryError
 
 from prdash import pr_search
-from prdash.plugin_api import GITHUB_API_VERSION
+from .github_transport import (
+    GRAPHQL_RETRY_ATTEMPTS, TRANSIENT_STATUS_CODES, GitHubError, GitHubTransport, RateLimited, TransientError,
+)
 from .pr_suggestions import find_pr_suggestions
 
 
 logger = logging.getLogger(__name__)
 
-GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql'
 GITHUB_PROVIDER = 'github'
 MERGED_PR_LIMIT = 200
 USERNAME_CACHE_TTL_SECONDS = 86400
 GRAPHQL_PR_BATCH_SIZE = 25
 GRAPHQL_REVIEW_PAGE_SIZE = 100
-GRAPHQL_RETRY_ATTEMPTS = 4
-GRAPHQL_RETRY_BACKOFF_SECONDS = 1.0
-GRAPHQL_TIMEOUT_SECONDS = 20
-GRAPHQL_TRANSIENT_STATUS_CODES = {502, 503, 504}
-GRAPHQL_RATE_LIMIT_COOLDOWN_SECONDS = 60
+SEARCH_PAGE_SIZE = 100
+MAX_SEARCH_RESULTS = 1000
 SEARCH_QUERY_MAX_LENGTH = 2000
 
 DEPENDENCY_PHRASE_RE = re.compile(
@@ -462,8 +456,6 @@ class GitHubClient:
 
     def __init__(self, user):
         self.user = user
-        self._client = None
-        self._username = None  # Cached GitHub username
         self._grouped_errors = {}  # {(error_type, detail): [repo1, repo2, ...]}
         self._grouped_warnings = {}  # {(warning_type, detail): [repo1, repo2, ...]}
         self._rate_limited_repos = set()
@@ -472,16 +464,23 @@ class GitHubClient:
         # errors/warnings from its own thread.
         self._message_lock = threading.Lock()
 
-    @property
-    def client(self):
-        """Lazily initialize the GitHub client with the user's OAuth token."""
-        if self._client is None:
-            token = self._get_token()
-            if token:
-                from github import Github
-                # Disable automatic retries so we can handle rate limits ourselves
-                self._client = Github(token, timeout=10, retry=0)
-        return self._client
+    @cached_property
+    def _api(self) -> GitHubTransport | None:
+        token = self._get_token()
+        return GitHubTransport(token) if token else None
+
+    def _fetch_concurrently(self, jobs, fetch):
+        """Yield jobs with their results as they finish, using the caller for a single job."""
+        # Resolve credentials before the workers start so they never need database connections.
+        if not jobs or not self._api:
+            return
+        if len(jobs) == 1:
+            yield jobs[0], fetch(jobs[0])
+            return
+        with ThreadPoolExecutor(max_workers=min(10, len(jobs))) as executor:
+            futures = {executor.submit(fetch, job): job for job in jobs}
+            for future in as_completed(futures):
+                yield futures[future], future.result()
 
     def _get_token(self) -> Optional[str]:
         """Get the GitHub token for the user.
@@ -489,20 +488,18 @@ class GitHubClient:
         Prefers Personal Access Token (PAT) if available, falls back to OAuth token.
         PAT is useful for accessing enterprise repos that require SSO authorization.
         """
-        # First, try to get a Personal Access Token (preferred for enterprise repos)
-        from .models import PersonalAccessToken
-        try:
-            pat = PersonalAccessToken.objects.get(user=self.user)
-            if pat.token:
-                return pat.token
-        except PersonalAccessToken.DoesNotExist:
-            pass
-
-        # Fall back to OAuth token
         from allauth.socialaccount.models import SocialToken
+        from .models import PersonalAccessToken
+
+        if self.user is None:
+            return None
+        pat = PersonalAccessToken.objects.filter(user=self.user).values_list('token', flat=True).first()
+        if pat:
+            return pat
+
         social_token = SocialToken.objects.filter(
             account__user=self.user,
-            account__provider='github'
+            account__provider=GITHUB_PROVIDER
         ).first()
         if social_token:
             return social_token.token
@@ -541,12 +538,19 @@ class GitHubClient:
     @property
     def errors(self) -> list[str]:
         """Return formatted error messages grouped by type."""
-        return self._format_grouped_messages(self._grouped_errors)
+        with self._message_lock:
+            return self._format_grouped_messages(self._grouped_errors)
 
     @property
     def warnings(self) -> list[str]:
-        """Return formatted warning messages grouped by type."""
-        return self._format_grouped_messages(self._grouped_warnings)
+        with self._message_lock:
+            warnings = self._format_grouped_messages(self._grouped_warnings)
+            repos = sorted(self._rate_limited_repos)
+        if len(repos) > 3:
+            warnings.append(f"Rate limit hit. {len(repos)} repos not loaded.")
+        elif repos:
+            warnings.append(f"Rate limit hit. Not loaded: {', '.join(repos)}")
+        return warnings
 
     @staticmethod
     def _repo_label(owner: Optional[str], name: Optional[str]) -> str:
@@ -559,41 +563,14 @@ class GitHubClient:
         for start in range(0, len(items), size):
             yield items[start:start + size]
 
-    def _summarize_response(self, response: requests.Response) -> str:
-        """Return a short, safe description of a GitHub error response."""
-        try:
-            data = response.json()
-        except ValueError:
-            text = (response.text or '').strip()
-            headers = getattr(response, 'headers', {}) or {}
-            content_type = headers.get('Content-Type', '')
-            sample = text[:500].lower()
-
-            if (
-                'html' in content_type.lower()
-                or '<html' in sample
-                or '<!doctype html' in sample
-            ):
-                return 'HTML error page omitted'
-            if not text:
-                return 'empty response body'
-            return ' '.join(text.split())[:200]
-
-        if isinstance(data, dict):
-            message = data.get('message') or data.get('error')
-            if message:
-                return str(message)[:200]
-
-            errors = data.get('errors')
-            if isinstance(errors, list) and errors:
-                first_error = errors[0]
-                if isinstance(first_error, dict):
-                    message = first_error.get('message')
-                    if message:
-                        return str(message)[:200]
-                return str(first_error)[:200]
-
-        return 'JSON response without error message'
+    def _report_failure(self, error: GitHubError, owner=None, name=None, operation='GitHub request'):
+        if isinstance(error, RateLimited):
+            with self._message_lock:
+                self._rate_limited_repos.add(self._repo_label(owner, name))
+        elif error.status is None:
+            self._add_warning(f'{error}. Try refreshing', self._repo_label(owner, name))
+        else:
+            self._handle_error(owner, name, status_code=error.status, message=str(error), operation=operation)
 
     def _handle_error(
         self,
@@ -619,9 +596,8 @@ class GitHubClient:
         repo_name = self._repo_label(owner, name)
         message_lower = message.lower()
 
-        # Log the error
         if status_code:
-            logger.warning("%s failed for %s: HTTP %s; %s", operation, repo_name, status_code, message)
+            logger.warning("%s failed for %s: HTTP %s, %s", operation, repo_name, status_code, message)
         else:
             logger.warning(
                 "%s failed for %s: %s %s%s",
@@ -632,16 +608,11 @@ class GitHubClient:
                 f" (path: {'.'.join(map(str, path))})" if path else '',
             )
 
-        # Check for rate limiting
-        if (
-            (status_code == 403 and 'rate limit' in message_lower)
-            or error_type == 'RATE_LIMITED'
-            or 'rate limit' in message_lower
-        ):
-            self._rate_limited_repos.add(repo_name)
+        if error_type == 'RATE_LIMITED' or 'rate limit' in message_lower:
+            with self._message_lock:
+                self._rate_limited_repos.add(repo_name)
             return
 
-        # Check for SAML enforcement (case-insensitive)
         if 'saml' in message_lower:
             self._add_error("Access denied", repo_name, "SAML SSO required")
             return
@@ -654,7 +625,7 @@ class GitHubClient:
             self._add_error("Access denied", repo_name, detail)
         elif status_code == 404 or error_type == 'NOT_FOUND':
             self._add_error("Repository not found or not accessible", repo_name)
-        elif status_code in GRAPHQL_TRANSIENT_STATUS_CODES:
+        elif status_code in TRANSIENT_STATUS_CODES:
             self._add_warning(
                 "GitHub temporarily unavailable. Try refreshing",
                 repo_name,
@@ -668,314 +639,88 @@ class GitHubClient:
             detail = ': '.join(part for part in (error_type, message[:200]) if part)
             self._add_error(f"{operation} failed", repo_name if "/" in repo_name else "", detail)
 
-    def _rate_limit_cooldown_key(self) -> str:
-        return f"github_graphql_rate_limit_cooldown:{self.user.id}"
-
-    def _rate_limit_cooldown_active(self) -> bool:
-        return cache.get(self._rate_limit_cooldown_key()) is not None
-
-    def _start_rate_limit_cooldown(self, retry_after: Optional[str]) -> None:
-        """Pause further GraphQL calls until the secondary rate limit clears."""
-        seconds = GRAPHQL_RATE_LIMIT_COOLDOWN_SECONDS
-        if retry_after:
-            try:
-                seconds = max(seconds, int(retry_after))
-            except ValueError:
-                pass
-        cache.set(self._rate_limit_cooldown_key(), True, seconds)
-
-    @staticmethod
-    def _retry_delay(attempt: int) -> float:
-        """Backoff for retry `attempt`, jittered so parallel batches don't retry in lockstep."""
-        return GRAPHQL_RETRY_BACKOFF_SECONDS * attempt + random.uniform(0, GRAPHQL_RETRY_BACKOFF_SECONDS)
-
-    def _split_and_retry(self, items: list, fetch_fn) -> list:
-        """Halve `items` and retry each half via `fetch_fn` in parallel.
-
-        Used when a batched GraphQL call exhausts its retries, so a single bad
-        batch only drops the smallest possible slice instead of the whole thing.
-        """
-        if len(items) == 1:
-            return []
-        halves = list(self._iter_chunks(items, -(-len(items) // 2)))
-        result = []
-        with ThreadPoolExecutor(max_workers=len(halves)) as executor:
-            futures = [executor.submit(fetch_fn, half) for half in halves]
-            for future in as_completed(futures):
-                result.extend(future.result())
-        return result
-
     def _post_graphql(
         self,
         query: str,
-        owner: Optional[str] = None,
-        name: Optional[str] = None,
+        owner: str | None = None,
+        name: str | None = None,
         operation: str = 'GitHub GraphQL query',
-        token: Optional[str] = None,
         max_attempts: int = GRAPHQL_RETRY_ATTEMPTS,
-        ignore_error: Optional[Callable[[dict], bool]] = None,
-    ) -> Optional[dict]:
-        """Execute a GitHub GraphQL query with retries and safe error reporting."""
-        token = token or self._get_token()
-        if not token:
+        ignore_error: Callable[[dict], bool] | None = None,
+        allow_split: bool = False,
+    ) -> dict | None:
+        if not self._api:
+            return None
+        try:
+            payload = self._api.graphql(query, attempts=max_attempts)
+        except GitHubError as error:
+            if allow_split and isinstance(error, TransientError):
+                raise
+            self._report_failure(error, owner, name, operation)
             return None
 
-        repo_name = self._repo_label(owner, name)
-
-        if self._rate_limit_cooldown_active():
-            self._rate_limited_repos.add(repo_name)
-            return None
-
-        headers = {
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/vnd.github+json',
-            'Content-Type': 'application/json',
-            'X-GitHub-Api-Version': GITHUB_API_VERSION,
-        }
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                response = requests.post(
-                    GITHUB_GRAPHQL_URL,
-                    json={'query': query},
-                    headers=headers,
-                    timeout=GRAPHQL_TIMEOUT_SECONDS,
-                )
-            except requests.exceptions.RequestException as error:
-                retryable = isinstance(error, (
-                    requests.exceptions.Timeout,
-                    requests.exceptions.ConnectionError,
-                    requests.exceptions.ChunkedEncodingError,
-                ))
-                if retryable and attempt < max_attempts:
-                    time.sleep(self._retry_delay(attempt))
-                    continue
-
-                if isinstance(error, requests.exceptions.Timeout):
-                    logger.warning("%s timed out for %s", operation, repo_name)
-                    self._add_warning("GitHub timed out. Try refreshing", repo_name)
-                else:
-                    logger.warning("%s request failed for %s", operation, repo_name, exc_info=True)
-                    self._add_warning("GitHub request failed. Try refreshing", repo_name)
-                return None
-
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                except ValueError:
-                    summary = self._summarize_response(response)
-                    logger.warning(
-                        "%s returned non-JSON response for %s: %s",
-                        operation,
-                        repo_name,
-                        summary,
-                    )
-                    self._add_warning("GitHub returned invalid response. Try refreshing", repo_name)
-                    return None
-
-                # Handle GraphQL errors from 200 response
-                errors = data.get('errors')
-                if errors and ignore_error is not None:
-                    errors = [error for error in errors if not (isinstance(error, dict) and ignore_error(error))]
-                    data['errors'] = errors
-                if errors:
-                    for error in errors:
-                        if not isinstance(error, dict):
-                            logger.warning("%s returned GraphQL error for %s: %s", operation, repo_name, error)
-                            continue
-
-                        error_type = error.get('type') or error.get('extensions', {}).get('code')
-                        message = error.get('message', '')
-                        self._handle_error(
-                            owner or '',
-                            name or '',
-                            error_type=error_type,
-                            message=message,
-                            operation=operation,
-                            path=error.get('path'),
-                        )
-
-                return data
-
-            if response.status_code in GRAPHQL_TRANSIENT_STATUS_CODES and attempt < max_attempts:
-                summary = self._summarize_response(response)
-                logger.warning(
-                    "%s returned transient HTTP %s for %s; retrying. %s",
-                    operation,
-                    response.status_code,
-                    repo_name,
-                    summary,
-                )
-                time.sleep(self._retry_delay(attempt))
-                continue
-
-            # Handle non-200 HTTP response
-            summary = self._summarize_response(response)
-            if response.status_code == 403 and 'rate limit' in summary.lower():
-                self._start_rate_limit_cooldown(response.headers.get('Retry-After'))
+        errors = payload.get('errors') or []
+        if errors and ignore_error:
+            errors = [error for error in errors if not ignore_error(error)]
+            payload['errors'] = errors
+        for error in errors:
             self._handle_error(
-                owner or '',
-                name or '',
-                status_code=response.status_code,
-                message=summary,
-                operation=operation,
+                owner, name, operation=operation, path=error.get('path'),
+                error_type=error.get('type') or (error.get('extensions') or {}).get('code'),
+                message=str(error.get('message') or ''),
             )
-            return None
+        return payload
 
-        return None
+    def _query_batch(self, batch, build_query, **options):
+        """Retry each half once in the same worker, reporting only unrecovered failures."""
+        try:
+            payload = self._post_graphql(build_query(batch), allow_split=len(batch) > 1, **options)
+        except TransientError:
+            for half in self._iter_chunks(batch, (len(batch) + 1) // 2):
+                payload = self._post_graphql(build_query(half), max_attempts=1, **options)
+                if payload is not None:
+                    yield half, payload['data']
+        else:
+            if payload is not None:
+                yield batch, payload['data']
 
     def get_notification_triggers(self) -> dict:
         """Get HX-Trigger dict for errors and warnings."""
         triggers = {}
-        if self.errors:
-            triggers['showErrors'] = self.errors
-        if self.warnings:
-            triggers['showWarnings'] = self.warnings
+        if errors := self.errors:
+            triggers['showErrors'] = errors
+        if warnings := self.warnings:
+            triggers['showWarnings'] = warnings
         return triggers
 
-    def _is_rate_limit_error(self, e: Exception) -> bool:
-        """Check if exception is a rate limit error."""
-        if isinstance(e, RateLimitExceededException):
-            return True
-        if isinstance(e, MaxRetryError):
-            return True
-        if not (hasattr(e, 'status') and e.status == 403):
-            return False
-        if not (hasattr(e, 'data') and isinstance(e.data, dict)):
-            return True
-        api_msg = e.data.get('message', '').lower()
-        return 'rate limit' in api_msg
-
-    def _handle_api_error(self, e: Exception, owner: str, name: str) -> None:
-        """Handle GitHub API errors from PyGithub exceptions."""
-        if self._is_rate_limit_error(e):
-            self._rate_limited_repos.add(f"{owner}/{name}")
-            return
-
-        status_code = e.status if hasattr(e, 'status') else None
-        message = e.data.get('message', '') if hasattr(e, 'data') and isinstance(e.data, dict) else str(e)
-
-        self._handle_error(owner, name, status_code=status_code, message=message)
-
     def get_pr_suggestions(self, enabled_repos: list[str]) -> list[dict]:
-        if not enabled_repos:
+        if not enabled_repos or not self._api:
             return []
         return find_pr_suggestions(
-            self.user.id, self.get_username(), self._get_token(), enabled_repos, self._post_graphql,
+            self.user.id, self.get_username(), self._api, enabled_repos, self._post_graphql,
         )
 
     def validate_repo(self, owner: str, name: str) -> tuple[bool, str]:
         """Validate that a repository exists and is accessible."""
-        if not self.client:
+        if not self._api:
             return False, "Not authenticated with GitHub"
 
+        repo = f'{owner}/{name}'
         try:
-            repo = self.client.get_repo(f"{owner}/{name}")
-            return True, f"Found: {repo.full_name}"
-        except Exception as e:
-            # Handle GithubException without importing at module level
-            if hasattr(e, 'status'):
-                # Extract detailed message if available
-                detailed_msg = ""
-                if hasattr(e, 'data') and isinstance(e.data, dict):
-                    detailed_msg = e.data.get('message', '')
+            data = self._api.get_json(f'repos/{quote(owner, safe="")}/{quote(name, safe="")}')
+        except GitHubError as error:
+            if error.status == 404:
+                return False, f'Repository {repo} not found'
+            if error.status == 403:
+                if 'saml' in str(error).lower():
+                    return False, f'Access denied to {repo}: SAML SSO enforcement. Re-authorize OAuth app.'
+                return False, f'Access denied to {repo}: {error}'
+            return False, f'Error accessing {repo}: {error}'
+        if not data.get('full_name'):
+            return False, f'Error accessing {repo}'
+        return True, f"Found: {data['full_name']}"
 
-                if e.status == 404:
-                    error_msg = f"Repository {owner}/{name} not found"
-                elif e.status == 403:
-                    if 'SAML' in detailed_msg:
-                        error_msg = f"Access denied to {owner}/{name}: SAML SSO enforcement. Re-authorize OAuth app."
-                    elif detailed_msg:
-                        error_msg = f"Access denied to {owner}/{name}: {detailed_msg}"
-                    else:
-                        error_msg = f"Access denied to {owner}/{name} (you may not have permission)"
-                else:
-                    if detailed_msg:
-                        error_msg = f"Error accessing {owner}/{name}: {detailed_msg}"
-                    else:
-                        error_msg = f"Error accessing {owner}/{name}"
-                return False, error_msg
-            return False, f"Error accessing {owner}/{name}: {str(e)}"
-
-    def _fetch_prs_batch_graphql(self, owner: str, name: str, pr_numbers: list[int]) -> list[PullRequestInfo]:
-        """Fetch multiple PRs using GraphQL to minimize API calls.
-
-        Batches are independent network calls, so they are fetched in parallel.
-        """
-        if not pr_numbers:
-            return []
-
-        if len(pr_numbers) > GRAPHQL_PR_BATCH_SIZE:
-            batches = list(self._iter_chunks(pr_numbers, GRAPHQL_PR_BATCH_SIZE))
-            result = []
-            with ThreadPoolExecutor(max_workers=min(10, len(batches))) as executor:
-                futures = [
-                    executor.submit(self._fetch_prs_batch_graphql, owner, name, batch)
-                    for batch in batches
-                ]
-                for future in as_completed(futures):
-                    result.extend(future.result())
-            return result
-
-        try:
-            # Build GraphQL query to fetch all PR data at once
-            # Keep batches bounded so GitHub does not time out on large repos.
-            pr_queries = []
-            for i, pr_num in enumerate(pr_numbers):
-                pr_queries.append(f'''
-                    pr{i}: pullRequest(number: {pr_num}) {{
-                        {PR_GRAPHQL_FIELDS}
-                    }}
-                ''')
-
-            query = f'''
-                query {{
-                    repository(owner: "{owner}", name: "{name}") {{
-                        {' '.join(pr_queries)}
-                    }}
-                }}
-            '''
-
-            # Execute GraphQL query
-            data = self._post_graphql(
-                query,
-                owner=owner,
-                name=name,
-                operation='PR details GraphQL query',
-                ignore_error=_is_hidden_check,
-            )
-            if data is None:
-                return self._split_and_retry(
-                    pr_numbers,
-                    partial(self._fetch_prs_batch_graphql, owner, name),
-                )
-
-            # Parse results
-            result = []
-            repo_data = data.get('data', {}).get('repository', {})
-
-            if not repo_data:
-                return []
-
-            pr_nodes = []
-            for i, _ in enumerate(pr_numbers):
-                pr_data = repo_data.get(f'pr{i}')
-                if pr_data:
-                    pr_nodes.append((pr_data, owner, name))
-            self._paginate_pr_review_connections_batch(pr_nodes)
-
-            for pr_data, _, _ in pr_nodes:
-                pr_info = self._parse_pr_from_graphql(pr_data, owner, name)
-                if pr_info:
-                    result.append(pr_info)
-
-            self._attach_dependency_statuses(result)
-            return result
-
-        except Exception:
-            return []
-
-    def _fetch_prs_multi_repo_graphql(
+    def _fetch_multi_repo_prs(
         self, pr_data: dict[tuple[str, str], list[int]],
         progress: Optional[Callable[[str, int, int], None]] = None,
     ) -> list[PullRequestInfo]:
@@ -985,93 +730,60 @@ class GitHubClient:
         Batches are independent network calls, so they are fetched in parallel.
         `progress`, if provided, is called as progress(phase, done, total) in PRs.
         """
-        if not pr_data:
-            return []
-
-        # Flatten to list of (owner, name, pr_number) for batching
-        all_prs: list[tuple[str, str, int]] = []
-        for (owner, name), pr_numbers in pr_data.items():
-            for pr_num in pr_numbers:
-                all_prs.append((owner, name, pr_num))
-
+        all_prs = [(owner, name, number) for (owner, name), numbers in pr_data.items() for number in numbers]
         if not all_prs:
             return []
 
         batches = list(self._iter_chunks(all_prs, GRAPHQL_PR_BATCH_SIZE))
-
+        if progress:
+            progress('Fetching PR details', 0, len(all_prs))
         result = []
         done = 0
-        if progress:
-            progress('Fetching PR details', done, len(all_prs))
-        with ThreadPoolExecutor(max_workers=min(10, len(batches))) as executor:
-            futures = {executor.submit(self._fetch_pr_batch_multi_repo, batch): len(batch) for batch in batches}
-            for future in as_completed(futures):
-                result.extend(future.result())
-                done += futures[future]
-                if progress:
-                    progress('Fetching PR details', done, len(all_prs))
+        for batch, details in self._fetch_concurrently(batches, self._fetch_pr_batch_multi_repo):
+            result.extend(details)
+            done += len(batch)
+            if progress:
+                progress('Fetching PR details', done, len(all_prs))
 
         self._attach_dependency_statuses(result)
         return result
 
-    def _fetch_pr_batch_multi_repo(
-        self, prs: list[tuple[str, str, int]]
-    ) -> list[PullRequestInfo]:
-        """Fetch a batch of PRs from multiple repos in one GraphQL query."""
-        if not prs:
-            return []
+    @staticmethod
+    def _pr_details_query(prs):
+        repositories = {}
+        for i, (owner, name, number) in enumerate(prs):
+            repositories.setdefault((owner, name), []).append(f'pr{i}: pullRequest(number: {number}) {{ ...Details }}')
+        selections = [
+            f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {" ".join(fields)} }}'
+            for i, ((owner, name), fields) in enumerate(repositories.items())
+        ]
+        return f"query {{ {' '.join(selections)} }} fragment Details on PullRequest {{ {PR_GRAPHQL_FIELDS} }}"
 
-        # Build query with aliased repository blocks
-        pr_queries = []
-        alias_map: dict[str, tuple[str, str]] = {}
-
-        for i, (owner, name, pr_num) in enumerate(prs):
-            alias = f"r{i}"
-            alias_map[alias] = (owner, name)
-            pr_queries.append(f'''
-                {alias}: repository(owner: "{owner}", name: "{name}") {{
-                    pullRequest(number: {pr_num}) {{
-                        {PR_GRAPHQL_FIELDS}
-                    }}
-                }}
-            ''')
-
-        query = f'''
-            query {{
-                {' '.join(pr_queries)}
-            }}
-        '''
-
-        data = self._post_graphql(
-            query,
-            operation='Multi-repo PR details GraphQL query',
-            ignore_error=_is_hidden_check,
+    def _fetch_pr_batch_multi_repo(self, prs: list[tuple[str, str, int]]) -> list[PullRequestInfo]:
+        repos = {(owner, name) for owner, name, _ in prs}
+        owner, name = next(iter(repos)) if len(repos) == 1 else (None, None)
+        pages = self._query_batch(
+            prs, self._pr_details_query, owner=owner, name=name,
+            operation='PR details GraphQL query', ignore_error=_is_hidden_check,
         )
-        if data is None:
-            return self._split_and_retry(prs, self._fetch_pr_batch_multi_repo)
-
         pr_nodes = []
-        query_data = data.get('data', {})
-
-        for alias, (owner, name) in alias_map.items():
-            repo_data = query_data.get(alias)
-            if not repo_data:
-                continue
-
-            pr_node = repo_data.get('pullRequest')
-            if not pr_node:
-                continue
-
-            pr_nodes.append((pr_node, owner, name))
+        for batch, data in pages:
+            nodes = {alias: node for repo in data.values() if isinstance(repo, dict) for alias, node in repo.items()}
+            for i, (owner, name, _) in enumerate(batch):
+                node = nodes.get(f'pr{i}')
+                if isinstance(node, dict):
+                    pr_nodes.append((node, owner, name))
+                else:
+                    self._add_warning('GitHub returned incomplete PR details', f'{owner}/{name}')
 
         self._paginate_pr_review_connections_batch(pr_nodes)
-
         result = []
-        for pr_node, owner, name in pr_nodes:
-            pr_info = self._parse_pr_from_graphql(pr_node, owner, name)
-            if pr_info:
-                result.append(pr_info)
-
+        for node, owner, name in pr_nodes:
+            pr = self._parse_pr_from_graphql(node, owner, name)
+            if pr:
+                result.append(pr)
+            elif node.get('author'):
+                self._add_warning('GitHub returned incomplete PR details', f'{owner}/{name}')
         return result
 
     @staticmethod
@@ -1200,15 +912,11 @@ class GitHubClient:
                     {' '.join(selections)}
                 }}
             '''
-            try:
-                data = self._post_graphql(
-                    query,
-                    operation='PR dependency status GraphQL query',
-                    ignore_error=_is_unresolved_dependency,
-                )
-            except Exception:
-                logger.exception('PR dependency status lookup failed')
-                data = None
+            data = self._post_graphql(
+                query,
+                operation='PR dependency status GraphQL query',
+                ignore_error=_is_unresolved_dependency,
+            )
             if not isinstance(data, dict):
                 for key, _ in batch:
                     resolved[key] = 'unknown'
@@ -1239,10 +947,6 @@ class GitHubClient:
                     valid_dependencies.append(dependency)
             pr.dependencies = valid_dependencies
 
-    def _paginate_pr_review_connections(self, pr_data: dict, owner: str, name: str) -> None:
-        """Append remaining review and review-thread pages to a PR response."""
-        self._paginate_pr_review_connections_batch([(pr_data, owner, name)])
-
     def _paginate_pr_review_connections_batch(
         self, pr_nodes: list[tuple[dict, str, str]]
     ) -> None:
@@ -1262,10 +966,7 @@ class GitHubClient:
                 next_pending.extend(self._fetch_pr_review_page_batch(batch))
             pending = next_pending
 
-    def _fetch_pr_review_page_batch(
-        self, pr_nodes: list[tuple[dict, str, str]]
-    ) -> list[tuple[dict, str, str]]:
-        """Fetch one remaining review page for each PR in a bounded query."""
+    def _pr_review_page_query(self, pr_nodes):
         pr_queries = []
         for i, (pr_data, owner, name) in enumerate(pr_nodes):
             review_cursor = self._next_cursor(pr_data.get('reviews'))
@@ -1274,7 +975,7 @@ class GitHubClient:
             review_field = ''
             if review_cursor:
                 review_field = f'''
-                    reviews(first: {GRAPHQL_REVIEW_PAGE_SIZE}, after: "{review_cursor}") {{
+                    reviews(first: {GRAPHQL_REVIEW_PAGE_SIZE}, after: {json.dumps(review_cursor)}) {{
                         pageInfo {{ hasNextPage endCursor }}
                         nodes {{
                             author {{ login avatarUrl }}
@@ -1287,7 +988,7 @@ class GitHubClient:
             thread_field = ''
             if thread_cursor:
                 thread_field = f'''
-                    reviewThreads(first: {GRAPHQL_REVIEW_PAGE_SIZE}, after: "{thread_cursor}") {{
+                    reviewThreads(first: {GRAPHQL_REVIEW_PAGE_SIZE}, after: {json.dumps(thread_cursor)}) {{
                         pageInfo {{ hasNextPage endCursor }}
                         nodes {{
                             comments {{ totalCount }}
@@ -1296,7 +997,7 @@ class GitHubClient:
                 '''
 
             pr_queries.append(f'''
-                p{i}: repository(owner: "{owner}", name: "{name}") {{
+                p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{
                     pullRequest(number: {pr_data['number']}) {{
                         {review_field}
                         {thread_field}
@@ -1304,47 +1005,37 @@ class GitHubClient:
                 }}
             ''')
 
-        query = f'''
-            query {{
-                {' '.join(pr_queries)}
-            }}
-        '''
+        return f"query {{ {' '.join(pr_queries)} }}"
+
+    def _fetch_pr_review_page_batch(
+        self, pr_nodes: list[tuple[dict, str, str]]
+    ) -> list[tuple[dict, str, str]]:
         repos = {(owner, name) for _, owner, name in pr_nodes}
         owner, name = next(iter(repos)) if len(repos) == 1 else (None, None)
-        data = self._post_graphql(
-            query,
-            owner=owner,
-            name=name,
+        pages = self._query_batch(
+            pr_nodes, self._pr_review_page_query, owner=owner, name=name,
             operation='PR review pagination GraphQL query',
         )
-        if data is None:
-            return self._split_and_retry(pr_nodes, self._fetch_pr_review_page_batch)
-
-        query_data = data.get('data', {})
         next_pending = []
-        for i, (pr_data, owner, name) in enumerate(pr_nodes):
-            page_pr = query_data.get(f'p{i}', {}).get('pullRequest')
-            if not page_pr:
-                continue
-
-            reviews = pr_data.get('reviews')
-            if self._next_cursor(reviews):
-                page = page_pr.get('reviews', {})
-                reviews.setdefault('nodes', []).extend(page.get('nodes', []))
-                reviews['pageInfo'] = page.get('pageInfo', {})
-
-            review_threads = pr_data.get('reviewThreads')
-            if self._next_cursor(review_threads):
-                page = page_pr.get('reviewThreads', {})
-                review_threads.setdefault('nodes', []).extend(page.get('nodes', []))
-                review_threads['pageInfo'] = page.get('pageInfo', {})
-
-            if (
-                self._next_cursor(pr_data.get('reviews'))
-                or self._next_cursor(pr_data.get('reviewThreads'))
-            ):
-                next_pending.append((pr_data, owner, name))
-
+        for batch, data in pages:
+            for i, (pr, owner, name) in enumerate(batch):
+                page = (data.get(f'p{i}') or {}).get('pullRequest') or {}
+                pending = False
+                for connection_name in ('reviews', 'reviewThreads'):
+                    connection = pr.get(connection_name)
+                    cursor = self._next_cursor(connection)
+                    if not cursor:
+                        continue
+                    part = page.get(connection_name) or {}
+                    if not isinstance(part.get('nodes'), list) or self._next_cursor(part) == cursor:
+                        self._add_warning('GitHub returned an incomplete review page', f'{owner}/{name}')
+                        connection['pageInfo'] = {}
+                        continue
+                    connection.setdefault('nodes', []).extend(part['nodes'])
+                    connection['pageInfo'] = part.get('pageInfo') or {}
+                    pending = pending or bool(self._next_cursor(connection))
+                if pending:
+                    next_pending.append((pr, owner, name))
         return next_pending
 
     @staticmethod
@@ -1496,14 +1187,14 @@ class GitHubClient:
             return True
 
         cursor = page_info.get('endCursor')
-        if not cursor:
+        if not cursor or cursor == entry.get(cursor_key):
             return False
         entry[cursor_key] = cursor
         return True
 
     @staticmethod
     def _graphql_timestamp(value: Optional[str]) -> Optional[datetime]:
-        if not value:
+        if not isinstance(value, str):
             return None
         try:
             return datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -1859,29 +1550,19 @@ class GitHubClient:
         except Exception:
             return ReviewStatus(state='not_reviewed', approval_count=0, comment_count=0)
 
-    def get_username(self) -> Optional[str]:
-        """Get the authenticated user's GitHub username (cached).
+    def get_username(self) -> str | None:
+        return self._username
 
-        Uses multiple layers of caching: instance -> Django cache -> SocialAccount -> API.
-        """
-        if self._username:
-            return self._username
+    @cached_property
+    def _username(self) -> str | None:
+        """Share successful lookups across requests and keep failures local to this fetch."""
+        cache_key = f'github_username:{self.user.id}'
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
 
-        cache_key = f"github_username:{self.user.id}"
-        cached_username = cache.get(cache_key)
-        if cached_username:
-            self._username = cached_username
-            return self._username
-
-        login = self._get_username_from_social_account()
+        login = self._get_username_from_social_account() or self._get_username_from_api()
         if login:
-            self._username = login
-            cache.set(cache_key, login, USERNAME_CACHE_TTL_SECONDS)
-            return self._username
-
-        login = self._get_username_from_api()
-        if login:
-            self._username = login
             cache.set(cache_key, login, USERNAME_CACHE_TTL_SECONDS)
         return login
 
@@ -1898,192 +1579,119 @@ class GitHubClient:
             logger.debug("Failed to get username from SocialAccount: %s", e)
         return None
 
-    def _get_username_from_api(self) -> Optional[str]:
-        """Get username from PyGithub API (fallback, can be sporadic)."""
-        if not self.client:
+    def _get_username_from_api(self) -> str | None:
+        if not self._api:
             return None
         try:
-            return self.client.get_user().login
-        except Exception:
-            return None
+            return self._api.get_json('user')['login']
+        except GitHubError as error:
+            self._report_failure(error)
+        except KeyError:
+            self._add_warning('GitHub returned an invalid user response')
+        return None
 
-    def finalize_warnings(self) -> None:
-        """Convert rate-limited repos into a single consolidated warning message."""
-        if not self._rate_limited_repos:
+    def _search_items(self, query, owner=None, name=None, *, fallback=None):
+        """Keep earlier pages when a later search fails. Deduplicate before applying caller limits."""
+        if not self._api:
             return
 
-        count = len(self._rate_limited_repos)
-        if count <= 3:
-            repos_str = ', '.join(sorted(self._rate_limited_repos))
-            self._add_warning(f"Rate limit hit. Not loaded: {repos_str}")
-        else:
-            self._add_warning(f"Rate limit hit. {count} repos not loaded.")
-
-    def _search_prs(
-        self, query: str, owner: str, name: str, limit: Optional[int] = None
-    ) -> list[int]:
-        """Search for PR numbers using REST API, paginating up to GitHub's 1000-result cap."""
-        token = self._get_token()
-        if not token:
-            return []
-
-        headers = {
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': GITHUB_API_VERSION,
-        }
-
-        seen: set[int] = set()
-        pr_numbers: list[int] = []
-        page = 1
-
-        try:
-            while True:
-                response = requests.get(
-                    'https://api.github.com/search/issues',
-                    params={
-                        'q': query,
-                        'sort': 'updated',
-                        'order': 'desc',
-                        'per_page': 100,
-                        'page': page,
-                    },
-                    headers=headers,
-                    timeout=30,
+        seen = set()
+        for page in range(1, MAX_SEARCH_RESULTS // SEARCH_PAGE_SIZE + 1):
+            try:
+                data = self._api.get_json(
+                    'search/issues', timeout=30, attempts=2,
+                    params={'q': query, 'sort': 'updated', 'order': 'desc', 'per_page': SEARCH_PAGE_SIZE, 'page': page},
                 )
+            except GitHubError as error:
+                if page == 1 and error.status == 422 and fallback:
+                    yield from self._search_items(fallback)
+                else:
+                    self._report_failure(error, owner, name, 'GitHub search')
+                return
 
-                if response.status_code == 403:
-                    if 'rate limit' in response.text.lower():
-                        self._rate_limited_repos.add(f"{owner}/{name}")
-                    else:
-                        self._handle_api_error_from_response(response, owner, name)
-                    break
+            items = data.get('items')
+            label = self._repo_label(owner, name)
+            if not isinstance(items, list):
+                self._add_warning('GitHub returned an invalid search response', label)
+                return
+            if data.get('incomplete_results'):
+                self._add_warning('GitHub returned incomplete search results', label)
 
-                if response.status_code != 200:
-                    self._handle_api_error_from_response(response, owner, name)
-                    break
+            for item in items:
+                if not isinstance(item, dict) or type(item.get('number')) is not int:
+                    self._add_warning('GitHub returned an invalid search result', label)
+                    continue
+                repo = item.get('repository_url', '') if not owner else ''
+                if not isinstance(repo, str) or (not owner and not repo):
+                    self._add_warning('GitHub returned an invalid search result', label)
+                    continue
+                key = (repo.rstrip('/').casefold(), item['number'])
+                if key not in seen:
+                    seen.add(key)
+                    yield item
+            total = data.get('total_count')
+            if len(items) < SEARCH_PAGE_SIZE or (isinstance(total, int) and page * SEARCH_PAGE_SIZE >= total):
+                return
 
-                data = response.json()
-                items = data.get('items', [])
-                for item in items:
-                    n = item['number']
-                    if n not in seen:
-                        seen.add(n)
-                        pr_numbers.append(n)
-                        if limit and len(pr_numbers) >= limit:
-                            return pr_numbers
-
-                # GitHub Search API caps at 1000 results; stop if this page wasn't full
-                if len(items) < 100:
-                    break
-
-                page += 1
-
-        except requests.exceptions.RequestException:
-            pass
-
-        return pr_numbers
+    def _search_prs(self, query: str, owner: str, name: str, limit: int | None = None) -> list[int]:
+        numbers = []
+        for item in self._search_items(query, owner, name):
+            numbers.append(item['number'])
+            if limit and len(numbers) >= limit:
+                break
+        return numbers
 
     def _search_assigned_issues_for_repo(
         self, owner: str, name: str, username: str, state: str
     ) -> list[IssueInfo]:
         """Search and parse assigned issues for one tracked repository."""
-        token = self._get_token()
-        if not token:
-            return []
-
         repo_name = f'{owner}/{name}'
         query = f'repo:{repo_name} is:issue is:{state} assignee:{username}'
-        headers = {
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': GITHUB_API_VERSION,
-        }
         issues = []
-        page = 1
+        for item in self._search_items(query, owner, name):
+            if item.get('pull_request'):
+                continue
+            number = item['number']
+            created_at = self._graphql_timestamp(item.get('created_at'))
+            updated_at = self._graphql_timestamp(item.get('updated_at'))
+            if not created_at or not updated_at:
+                continue
 
-        try:
-            while True:
-                response = requests.get(
-                    'https://api.github.com/search/issues',
-                    params={
-                        'q': query,
-                        'sort': 'updated',
-                        'order': 'desc',
-                        'per_page': 100,
-                        'page': page,
-                    },
-                    headers=headers,
-                    timeout=30,
-                )
-
-                if response.status_code == 403 and 'rate limit' in response.text.lower():
-                    self._add_warning('Rate limit hit. Some issues may not be loaded.', repo_name)
-                    break
-                if response.status_code != 200:
-                    self._handle_api_error_from_response(response, owner, name)
-                    break
-
-                data = response.json()
-                items = data.get('items', []) if isinstance(data, dict) else []
-                if not isinstance(items, list):
-                    self._add_warning('GitHub returned an unreadable issue response.', repo_name)
-                    break
-
-                for item in items:
-                    if not isinstance(item, dict) or item.get('pull_request'):
-                        continue
-                    number = item.get('number')
-                    created_at = self._graphql_timestamp(item.get('created_at'))
-                    updated_at = self._graphql_timestamp(item.get('updated_at'))
-                    if not isinstance(number, int) or not created_at or not updated_at:
-                        continue
-
-                    user = item.get('user') if isinstance(item.get('user'), dict) else {}
-                    labels = item.get('labels') if isinstance(item.get('labels'), list) else []
-                    assignees = item.get('assignees') if isinstance(item.get('assignees'), list) else []
-                    milestone = item.get('milestone') if isinstance(item.get('milestone'), dict) else {}
-                    issues.append(IssueInfo(
-                        number=number,
-                        title=str(item.get('title') or ''),
-                        url=str(item.get('html_url') or f'https://github.com/{repo_name}/issues/{number}'),
-                        repo_owner=owner,
-                        repo_name=name,
-                        author=str(user.get('login') or 'Unknown'),
-                        author_avatar=str(user.get('avatar_url') or ''),
-                        state=str(item.get('state') or state),
-                        created_at=created_at,
-                        updated_at=updated_at,
-                        labels=[
-                            {
-                                'name': str(label.get('name') or ''),
-                                'color': label.get('color')
-                                if isinstance(label.get('color'), str)
-                                and len(label['color']) == 6
-                                and all(char in '0123456789abcdefABCDEF' for char in label['color'])
-                                else 'd0d7de',
-                            }
-                            for label in labels if isinstance(label, dict)
-                        ],
-                        assignees=[
-                            str(assignee.get('login'))
-                            for assignee in assignees
-                            if isinstance(assignee, dict) and assignee.get('login')
-                        ],
-                        comment_count=item.get('comments') if isinstance(item.get('comments'), int) else 0,
-                        milestone=str(milestone.get('title') or ''),
-                        closed_at=self._graphql_timestamp(item.get('closed_at')),
-                    ))
-
-                if len(items) < 100 or page >= 10:
-                    break
-                page += 1
-        except requests.exceptions.RequestException as error:
-            logger.warning('Issue search failed for %s: %s', repo_name, error)
-            self._add_warning('GitHub request failed. Some issues may not be loaded.', repo_name)
-        except (TypeError, ValueError) as error:
-            logger.warning('Issue response could not be parsed for %s: %s', repo_name, error)
-            self._add_warning('GitHub returned an unreadable issue response.', repo_name)
+            user = item.get('user') if isinstance(item.get('user'), dict) else {}
+            labels = item.get('labels') if isinstance(item.get('labels'), list) else []
+            assignees = item.get('assignees') if isinstance(item.get('assignees'), list) else []
+            milestone = item.get('milestone') if isinstance(item.get('milestone'), dict) else {}
+            issues.append(IssueInfo(
+                number=number,
+                title=str(item.get('title') or ''),
+                url=str(item.get('html_url') or f'https://github.com/{repo_name}/issues/{number}'),
+                repo_owner=owner,
+                repo_name=name,
+                author=str(user.get('login') or 'Unknown'),
+                author_avatar=str(user.get('avatar_url') or ''),
+                state=str(item.get('state') or state),
+                created_at=created_at,
+                updated_at=updated_at,
+                labels=[
+                    {
+                        'name': str(label.get('name') or ''),
+                        'color': label.get('color')
+                        if isinstance(label.get('color'), str)
+                        and len(label['color']) == 6
+                        and all(char in '0123456789abcdefABCDEF' for char in label['color'])
+                        else 'd0d7de',
+                    }
+                    for label in labels if isinstance(label, dict)
+                ],
+                assignees=[
+                    str(assignee.get('login'))
+                    for assignee in assignees
+                    if isinstance(assignee, dict) and assignee.get('login')
+                ],
+                comment_count=item.get('comments') if isinstance(item.get('comments'), int) else 0,
+                milestone=str(milestone.get('title') or ''),
+                closed_at=self._graphql_timestamp(item.get('closed_at')),
+            ))
 
         return issues
 
@@ -2093,54 +1701,28 @@ class GitHubClient:
         """Get assigned issues in the requested state across tracked repositories."""
         if state not in {'open', 'closed'}:
             raise ValueError('Issue state must be open or closed')
-        if not repos or not self._get_token():
+        if not repos or not self._api:
             return []
 
         username = self.get_username()
         if not username:
             return []
 
+        def fetch(repo):
+            return self._search_assigned_issues_for_repo(*repo, username, state)
+
         issues = []
-        with ThreadPoolExecutor(max_workers=min(10, len(repos))) as executor:
-            futures = [
-                executor.submit(self._search_assigned_issues_for_repo, owner, name, username, state)
-                for owner, name in repos
-            ]
-            for future in as_completed(futures):
-                issues.extend(future.result())
+        for _, matches in self._fetch_concurrently(repos, fetch):
+            issues.extend(matches)
 
         issues.sort(key=lambda issue: (issue.updated_at, issue.number), reverse=True)
         return issues
-
-    def _handle_api_error_from_response(
-        self, response: requests.Response, owner: str, name: str
-    ) -> None:
-        """Handle errors from requests.Response objects."""
-        message = self._summarize_response(response)
-        self._handle_error(owner, name, status_code=response.status_code, message=message)
 
     def _resolve_author(self, author: Optional[str]) -> Optional[str]:
         """Default to the authenticated user when no explicit author is given."""
         if author is not None:
             return author
         return self.get_username()
-
-    def _finalize_repo_prs(
-        self, owner: str, name: str, pr_numbers: list[int], sort_key
-    ) -> list[PullRequestInfo]:
-        """Shared tail for get_X_for_repo: batch-fetch PR details and sort."""
-        if not pr_numbers:
-            return []
-        result = self._fetch_prs_batch_graphql(owner, name, pr_numbers)
-        result.sort(key=sort_key, reverse=True)
-        return result
-
-    def _search_and_finalize_repo_prs(
-        self, owner: str, name: str, query: str, sort_key, limit: Optional[int] = None
-    ) -> list[PullRequestInfo]:
-        """Search a single repo, then run the shared get_X_for_repo tail."""
-        pr_numbers = self._search_prs(query, owner, name, limit)
-        return self._finalize_repo_prs(owner, name, pr_numbers, sort_key)
 
     def _consolidated_search_and_fetch(
         self, repos: list[tuple[str, str]], query: str, sort_key, limit: Optional[int] = None
@@ -2152,22 +1734,7 @@ class GitHubClient:
         return all_prs
 
     def get_user_prs_for_repo(self, owner: str, name: str, author: Optional[str] = None) -> list[PullRequestInfo]:
-        """Get open PRs authored by the specified user (or current user) for a specific repository."""
-        if not self.client:
-            return []
-
-        try:
-            author = self._resolve_author(author)
-            if not author:
-                return []
-
-            query = f"repo:{owner}/{name} is:pr is:open author:{author}"
-            return self._search_and_finalize_repo_prs(
-                owner, name, query, lambda pr: (pr.updated_at, pr.number)
-            )
-        except Exception as e:
-            self._handle_api_error(e, owner, name)
-            return []
+        return self.get_all_user_prs([(owner, name)], author=author)
 
     def get_all_user_prs(self, repos: list[tuple[str, str]], author: Optional[str] = None) -> list[PullRequestInfo]:
         """Get all open PRs authored by the specified user (or current user) across multiple repositories.
@@ -2220,135 +1787,47 @@ class GitHubClient:
         if not searches:
             return []
 
-        def search_repo(repo, query):
-            return repo, self._search_prs(query, *repo)
+        def search_repo(job):
+            repo, query = job
+            return self._search_prs(query, *repo)
 
         pr_data = {}
         if progress:
             progress('Searching repositories', 0, len(searches))
-        with ThreadPoolExecutor(max_workers=min(10, len(searches))) as executor:
-            futures = [executor.submit(search_repo, repo, query) for repo, query in searches]
-            for done, future in enumerate(as_completed(futures), 1):
-                repo, numbers = future.result()
-                # Dedupes PRs found by several scopes, in search order.
-                pr_data.setdefault(repo, {}).update(dict.fromkeys(numbers))
-                if progress:
-                    progress('Searching repositories', done, len(searches))
+        for done, ((repo, _), numbers) in enumerate(self._fetch_concurrently(searches, search_repo), 1):
+            pr_data.setdefault(repo, {}).update(dict.fromkeys(numbers))
+            if progress:
+                progress('Searching repositories', done, len(searches))
         pr_data = {repo: list(numbers) for repo, numbers in pr_data.items() if numbers}
 
         all_prs = self._fetch_multi_repo_prs(pr_data, progress=progress)
         all_prs.sort(key=lambda pr: (pr.updated_at, pr.number), reverse=True)
         return all_prs
 
-    def _fetch_multi_repo_prs(
-        self, pr_data: dict[tuple[str, str], list[int]],
-        progress: Optional[Callable[[str, int, int], None]] = None,
-    ) -> list[PullRequestInfo]:
-        """Shared tail for the get_all_* multi-repo fetchers.
-
-        Guards the empty-result case, runs the batched GraphQL fetch, and
-        finalizes rate-limit warnings either way. Callers apply their own
-        sort key (and, for review requests, extra filtering) afterwards.
-        """
-        if not pr_data:
-            self.finalize_warnings()
-            return []
-
-        all_prs = self._fetch_prs_multi_repo_graphql(pr_data, progress=progress)
-        self.finalize_warnings()
-        return all_prs
-
     def _search_prs_consolidated(
-        self, query: str, repos: list[tuple[str, str]], limit: Optional[int] = None
+        self, query: str, repos: list[tuple[str, str]], limit: int | None = None
     ) -> dict[tuple[str, str], list[int]]:
-        """Search for PRs across all repos with one query, paginating like _search_prs.
+        """Search across tracked repositories, falling back to local filtering for rejected scopes."""
+        qualifiers = ' '.join(f'repo:{owner}/{name}' for owner, name in repos)
+        scoped = f'{query} {qualifiers}'
+        if len(scoped) > SEARCH_QUERY_MAX_LENGTH:
+            scoped = query
 
-        Filters results down to tracked repos. Returns dict mapping
-        (owner, name) -> [pr_numbers] for matching repos. Any results already
-        gathered from earlier pages are kept even if a later page errors out.
-        """
-        token = self._get_token()
-        if not token:
-            return {}
-
-        headers = {
-            'Authorization': f'Bearer {token}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': GITHUB_API_VERSION,
-        }
-
-        # Scoping to tracked repos saves pages of untracked results. Past the
-        # URL length GitHub accepts, search everything and filter instead.
-        unscoped_query = query
-        repo_qualifiers = ' '.join(f'repo:{owner}/{name}' for owner, name in repos)
-        if len(query) + len(repo_qualifiers) < SEARCH_QUERY_MAX_LENGTH:
-            query = f'{query} {repo_qualifiers}'
-
-        tracked_repos = {(owner.lower(), name.lower()) for owner, name in repos}
-        result: dict[tuple[str, str], list[int]] = {}
+        tracked = {f'{owner}/{name}'.casefold() for owner, name in repos}
+        result = {}
         found = 0
-        page = 1
-
-        try:
-            while True:
-                response = requests.get(
-                    'https://api.github.com/search/issues',
-                    params={
-                        'q': query,
-                        'sort': 'updated',
-                        'order': 'desc',
-                        'per_page': 100,
-                        'page': page,
-                    },
-                    headers=headers,
-                    timeout=30,
-                )
-
-                if response.status_code == 422 and page == 1 and query != unscoped_query:
-                    # GitHub rejects repo qualifiers when none of the repos are accessible
-                    query = unscoped_query
-                    continue
-
-                if response.status_code == 403:
-                    if 'rate limit' in response.text.lower():
-                        self._add_warning("Rate limit hit. Some PRs may not be loaded.")
-                    else:
-                        self._add_error("Access denied", detail=self._summarize_response(response))
-                    return result
-
-                if response.status_code != 200:
-                    self._add_warning(
-                        f"GitHub returned HTTP {response.status_code}. Some PRs may not be loaded."
-                    )
-                    return result
-
-                data = response.json()
-                items = data.get('items', [])
-
-                for item in items:
-                    repo_url = item.get('repository_url', '')
-                    parts = repo_url.rstrip('/').split('/')
-                    if len(parts) >= 2:
-                        owner, name = parts[-2], parts[-1]
-                        if (owner.lower(), name.lower()) in tracked_repos:
-                            result.setdefault((owner, name), []).append(item['number'])
-                            found += 1
-                            if limit and found >= limit:
-                                return result
-
-                # GitHub Search API caps at 1000 results; stop if this page wasn't full
-                if len(items) < 100:
-                    break
-                page += 1
-
-            return result
-
-        except requests.exceptions.Timeout:
-            self._add_warning("GitHub search timed out. Try refreshing.")
-            return result
-        except requests.exceptions.RequestException:
-            self._add_warning("GitHub search failed. Try refreshing.")
-            return result
+        for item in self._search_items(scoped, fallback=query if scoped != query else None):
+            parts = item['repository_url'].rstrip('/').rsplit('/', 2)
+            if len(parts) != 3:
+                continue
+            _, owner, name = parts
+            if f'{owner}/{name}'.casefold() not in tracked:
+                continue
+            result.setdefault((owner, name), []).append(item['number'])
+            found += 1
+            if limit and found >= limit:
+                break
+        return result
 
     @staticmethod
     def _union_pr_data(
@@ -2362,23 +1841,7 @@ class GitHubClient:
         return {key: list(pr_numbers) for key, pr_numbers in result.items()}
 
     def get_merged_prs_for_repo(self, owner: str, name: str, author: Optional[str] = None) -> list[PullRequestInfo]:
-        """Get recently merged PRs authored by the specified user (or current user) for a specific repository."""
-        if not self.client:
-            return []
-
-        try:
-            author = self._resolve_author(author)
-            if not author:
-                return []
-
-            query = f"repo:{owner}/{name} is:pr is:merged author:{author}"
-            return self._search_and_finalize_repo_prs(
-                owner, name, query, lambda pr: (pr.merged_at or pr.updated_at, pr.number),
-                limit=MERGED_PR_LIMIT,
-            )
-        except Exception as e:
-            self._handle_api_error(e, owner, name)
-            return []
+        return self.get_all_merged_prs([(owner, name)], author=author)
 
     def get_all_merged_prs(self, repos: list[tuple[str, str]], author: Optional[str] = None) -> list[PullRequestInfo]:
         """Get all recently merged PRs authored by the specified user (or current user) across multiple repositories.
@@ -2403,59 +1866,10 @@ class GitHubClient:
         reviewed_by_me: bool = False, include_all: bool = False,
         author: Optional[str] = None
     ) -> list[PullRequestInfo]:
-        """Get open PRs where the current user's review is requested for a specific repository.
-
-        Args:
-            approved_by_me: If True, only return PRs that I have approved.
-            reviewed_by_me: If True, return PRs that I have reviewed (any review state).
-            include_all: If True, return all PRs where user is involved as reviewer
-                (pending + reviewed + approved). Overrides other flags.
-            author: If provided, filter PRs to only include those authored by this user.
-        """
-        if not self.client:
-            return []
-
-        try:
-            username = self.get_username()
-            if not username:
-                return []
-
-            if include_all:
-                # Fetch both pending requests and reviewed PRs in parallel
-                pending_query = f"repo:{owner}/{name} is:pr is:open review-requested:{username}"
-                reviewed_query = f"repo:{owner}/{name} is:pr is:open reviewed-by:{username}"
-
-                if author:
-                    pending_query += f" author:{author}"
-                    reviewed_query += f" author:{author}"
-
-                # Run searches in parallel to reduce latency
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    pending_future = executor.submit(self._search_prs, pending_query, owner, name)
-                    reviewed_future = executor.submit(self._search_prs, reviewed_query, owner, name)
-                    pending_numbers = pending_future.result()
-                    reviewed_numbers = reviewed_future.result()
-
-                # Combine and deduplicate using set (order doesn't matter as results are sorted later)
-                pr_numbers = list(set(pending_numbers) | set(reviewed_numbers))
-            else:
-                if approved_by_me or reviewed_by_me:
-                    # Search for PRs where I was a reviewer
-                    query = f"repo:{owner}/{name} is:pr is:open reviewed-by:{username}"
-                else:
-                    # Search for PRs where review is requested from me
-                    query = f"repo:{owner}/{name} is:pr is:open review-requested:{username}"
-
-                # Add author filter if provided
-                if author:
-                    query += f" author:{author}"
-
-                pr_numbers = self._search_prs(query, owner, name)
-
-            return self._finalize_repo_prs(owner, name, pr_numbers, lambda pr: (pr.updated_at, pr.number))
-        except Exception as e:
-            self._handle_api_error(e, owner, name)
-            return []
+        return self.get_all_review_requests(
+            [(owner, name)], approved_by_me=approved_by_me, reviewed_by_me=reviewed_by_me,
+            include_all=include_all, author=author,
+        )
 
     def get_all_review_requests(
         self, repos: list[tuple[str, str]], approved_by_me: bool = False,
@@ -2478,28 +1892,17 @@ class GitHubClient:
         if not username:
             return []
 
+        author_filter = f' author:{author}' if author else ''
+        pending = f'is:pr is:open review-requested:{username}{author_filter}'
+        reviewed = f'is:pr is:open reviewed-by:{username}{author_filter}'
         if include_all:
-            pending_query = f"is:pr is:open review-requested:{username}"
-            reviewed_query = f"is:pr is:open reviewed-by:{username}"
-            if author:
-                pending_query += f" author:{author}"
-                reviewed_query += f" author:{author}"
+            def search(query):
+                return self._search_prs_consolidated(query, repos)
 
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                pending_future = executor.submit(self._search_prs_consolidated, pending_query, repos)
-                reviewed_future = executor.submit(self._search_prs_consolidated, reviewed_query, repos)
-                pending_data = pending_future.result()
-                reviewed_data = reviewed_future.result()
-
-            pr_data = self._union_pr_data(pending_data, reviewed_data)
+            results = self._fetch_concurrently([pending, reviewed], search)
+            pr_data = self._union_pr_data(*(matches for _, matches in results))
         else:
-            if approved_by_me or reviewed_by_me:
-                query = f"is:pr is:open reviewed-by:{username}"
-            else:
-                query = f"is:pr is:open review-requested:{username}"
-            if author:
-                query += f" author:{author}"
-
+            query = reviewed if approved_by_me or reviewed_by_me else pending
             pr_data = self._search_prs_consolidated(query, repos)
 
         all_prs = self._fetch_multi_repo_prs(pr_data)
@@ -2515,32 +1918,7 @@ class GitHubClient:
         return all_prs
 
     def get_assigned_prs_for_repo(self, owner: str, name: str, author: Optional[str] = None) -> list[PullRequestInfo]:
-        """Get open PRs where the current user is assigned for a specific repository.
-
-        Args:
-            author: If provided, filter PRs to only include those authored by this user.
-        """
-        if not self.client:
-            return []
-
-        try:
-            username = self.get_username()
-            if not username:
-                return []
-
-            # Use GitHub Search API
-            query = f"repo:{owner}/{name} is:pr is:open assignee:{username}"
-
-            # Add author filter if provided
-            if author:
-                query += f" author:{author}"
-
-            return self._search_and_finalize_repo_prs(
-                owner, name, query, lambda pr: (pr.updated_at, pr.number)
-            )
-        except Exception as e:
-            self._handle_api_error(e, owner, name)
-            return []
+        return self.get_all_assigned_prs([(owner, name)], author=author)
 
     def get_all_assigned_prs(self, repos: list[tuple[str, str]], author: Optional[str] = None) -> list[PullRequestInfo]:
         """Get all open PRs where the current user is assigned across multiple repositories.
@@ -2617,8 +1995,7 @@ class GitHubClient:
         if not repos or not username:
             return empty_result
 
-        token = self._get_token()
-        if not token:
+        if not self._api:
             return empty_result
 
         from datetime import datetime, timedelta, timezone
@@ -2637,22 +2014,18 @@ class GitHubClient:
         total_turnaround = 0.0
         turnaround_count = 0
 
-        # GitHub Search API caps results at 1000; page through in batches of 100.
-        SEARCH_PAGE_SIZE = 100
-        MAX_SEARCH_RESULTS = 1000
-
         def _paginate_search(
             owner: str, name: str, search_query: str, node_fields: str, operation: str
         ) -> list:
             """Page through a GraphQL search, returning all PullRequest nodes."""
             nodes: list = []
             cursor = None
-            while len(nodes) < MAX_SEARCH_RESULTS:
-                after = f', after: "{cursor}"' if cursor else ''
+            for _ in range(MAX_SEARCH_RESULTS // SEARCH_PAGE_SIZE):
+                after = f', after: {json.dumps(cursor)}' if cursor else ''
                 query = f'''
                     query {{
                         search(
-                            query: "{search_query}",
+                            query: {json.dumps(search_query)},
                             type: ISSUE, first: {SEARCH_PAGE_SIZE}{after}
                         ) {{
                             pageInfo {{ hasNextPage endCursor }}
@@ -2665,25 +2038,25 @@ class GitHubClient:
                     }}
                 '''
                 data = self._post_graphql(
-                    query, owner=owner, name=name, operation=operation, token=token,
+                    query, owner=owner, name=name, operation=operation,
                 )
                 if data is None:
                     break
-                search = data.get('data', {}).get('search', {})
-                nodes.extend(search.get('nodes', []))
-                page_info = search.get('pageInfo', {})
+                search = data['data'].get('search') or {}
+                nodes.extend(node for node in search.get('nodes') or [] if isinstance(node, dict))
+                page_info = search.get('pageInfo') or {}
                 if not page_info.get('hasNextPage'):
                     break
-                cursor = page_info.get('endCursor')
-                if not cursor:
+                next_cursor = page_info.get('endCursor')
+                if not next_cursor or next_cursor == cursor:
                     break
+                cursor = next_cursor
             if len(nodes) >= MAX_SEARCH_RESULTS:
                 logger.warning(
                     "%s hit the %d-result cap for %s/%s; review stats may be truncated",
                     operation, MAX_SEARCH_RESULTS, owner, name,
                 )
-            for pr in nodes:
-                self._paginate_pr_review_connections(pr, owner, name)
+            self._paginate_pr_review_connections_batch([(pr, owner, name) for pr in nodes])
             return nodes
 
         received_fields = '''
@@ -2731,25 +2104,17 @@ class GitHubClient:
                 'Review stats given GraphQL query',
             )
 
-        # Fetch both searches for every repo in parallel (network-bound); aggregate
-        # single-threaded below so the shared counters/dicts stay race-free.
-        received_by_repo: dict[tuple[str, str], list] = {}
-        given_by_repo: dict[tuple[str, str], list] = {}
-        with ThreadPoolExecutor(max_workers=min(10, len(repos) * 2)) as executor:
-            future_map = {}
-            for owner, name in repos:
-                future_map[executor.submit(_fetch_received, owner, name)] = ('received', owner, name)
-                future_map[executor.submit(_fetch_given, owner, name)] = ('given', owner, name)
-            for future in as_completed(future_map):
-                kind, owner, name = future_map[future]
-                try:
-                    result = future.result()
-                except Exception:
-                    result = []
-                if kind == 'received':
-                    received_by_repo[(owner, name)] = result
-                else:
-                    given_by_repo[(owner, name)] = result
+        def fetch_stats(job):
+            kind, owner, name = job
+            fetch = _fetch_received if kind == 'received' else _fetch_given
+            return fetch(owner, name)
+
+        jobs = [(kind, owner, name) for owner, name in repos for kind in ('received', 'given')]
+        received_by_repo = {}
+        given_by_repo = {}
+        for (kind, owner, name), result in self._fetch_concurrently(jobs, fetch_stats):
+            by_repo = received_by_repo if kind == 'received' else given_by_repo
+            by_repo[(owner, name)] = result
 
         # Aggregate reviews received (PRs the user authored)
         for prs in received_by_repo.values():

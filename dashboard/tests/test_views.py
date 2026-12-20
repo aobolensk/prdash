@@ -170,6 +170,12 @@ class RepositoryManagementTests(TestCase):
         self.client.login(username='testuser', password='testpass')
         cache.clear()
 
+    def test_cache_invalidation_outlasts_cached_snapshots(self):
+        views._invalidate_pr_results_cache(self.user)
+        future = timezone.now().timestamp() + views.PR_SNAPSHOT_CACHE_TTL
+        with patch('django.core.cache.backends.locmem.time.time', return_value=future):
+            self.assertEqual(cache.get(f'pr_results_gen:{self.user.id}'), 1)
+
     def _prime_pr_caches(self):
         cache.set(f'pr_results_gen:{self.user.id}', 7)
         cache.set(f'pr_results:{self.user.id}:7:/prs/:test', ['stale PR snapshot'])
@@ -321,6 +327,37 @@ class HTMXResponseTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, 'dashboard/partials/_pr_content.html')
+
+    @patch('requests.Session.post')
+    @patch('requests.Session.get')
+    def test_incomplete_search_preserves_the_last_complete_pr_list(self, get, post):
+        TrackedRepository.objects.create(user=self.user, owner='org', name='repo')
+        PersonalAccessToken.objects.create(user=self.user, token='pat')
+        cache.set(f'github_username:{self.user.id}', 'testuser')
+        get.side_effect = [
+            MagicMock(status_code=200, json=lambda: {'items': [
+                {'number': 1, 'repository_url': 'https://api.github.com/repos/org/repo'},
+            ]}),
+            MagicMock(status_code=200, json=lambda: {'items': [], 'incomplete_results': True}),
+            MagicMock(status_code=429, headers={}),
+        ]
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {'data': {'r0': {'pr0': {
+            'number': 1, 'title': 'Last complete result', 'url': 'https://github.com/org/repo/pull/1',
+            'author': {'login': 'testuser', 'avatarUrl': ''},
+            'createdAt': '2026-01-01T10:00:00Z', 'updatedAt': '2026-01-01T10:00:00Z',
+        }}}}
+
+        url = reverse('dashboard:repo_pr_list', args=['org', 'repo'])
+        first = self.client.get(url, HTTP_HX_REQUEST='true')
+        self.assertContains(first, 'Last complete result')
+        self.assertFalse(first.context['stale_data'])
+        for _ in range(2):
+            partial = self.client.get(url, HTTP_HX_REQUEST='true')
+            self.assertContains(partial, 'Last complete result')
+            self.assertTrue(partial.context['stale_data'])
+            self.assertIn('showWarnings', json.loads(partial.headers['HX-Trigger']))
+        post.assert_called_once()
 
     @patch('dashboard.views.GitHubClient')
     def test_pr_list_full_page(self, mock_github_client):
@@ -711,12 +748,15 @@ class PATManagementTests(TestCase):
         self.client = Client()
         self.user = User.objects.create_user(username='testuser', password='testpass')
         self.client.login(username='testuser', password='testpass')
+        cache.clear()
+        self.addCleanup(cache.clear)
 
-    @patch('dashboard.views.requests.get')
+    @patch('requests.Session.get')
     def test_save_pat_valid_token(self, mock_get):
         """Verify saving valid token."""
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.json.return_value = {'login': 'testuser'}
         mock_get.return_value = mock_response
 
         response = self.client.post(
@@ -728,7 +768,7 @@ class PATManagementTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(PersonalAccessToken.objects.filter(user=self.user).exists())
 
-    @patch('dashboard.views.requests.get')
+    @patch('requests.Session.get')
     def test_save_pat_invalid_token(self, mock_get):
         """Verify error on invalid token."""
         mock_response = MagicMock()
@@ -744,7 +784,33 @@ class PATManagementTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(PersonalAccessToken.objects.filter(user=self.user).exists())
 
-    @patch('dashboard.views.requests.get')
+    @patch('requests.Session.get')
+    def test_validation_failure_keeps_previous_token_and_cache(self, get):
+        PersonalAccessToken.objects.create(user=self.user, token='previous')
+        key = f'github_username:{self.user.id}'
+        cache.set(key, 'previous_user')
+        for status in (200, 502, 429):
+            with self.subTest(status=status):
+                get.return_value = MagicMock(status_code=status, headers={}, json=lambda: {})
+                response = self.client.post(reverse('dashboard:save_pat'), {'token': 'candidate'})
+                self.assertTrue(response.context['error'])
+                self.assertEqual(PersonalAccessToken.objects.get(user=self.user).token, 'previous')
+                self.assertEqual(cache.get(key), 'previous_user')
+
+    @patch('requests.Session.get')
+    def test_validation_falls_back_when_user_access_is_forbidden(self, get):
+        get.side_effect = [
+            MagicMock(status_code=403, headers={}, json=lambda: {'message': 'Access forbidden'}),
+            MagicMock(status_code=200, json=lambda: {'resources': {'core': {'remaining': 15}}}),
+        ]
+        key = f'github_username:{self.user.id}'
+        cache.set(key, 'previous_user')
+        self.client.post(reverse('dashboard:save_pat'), {'token': 'limited'})
+        self.assertEqual(get.call_args.args[0], 'https://api.github.com/rate_limit')
+        self.assertEqual(PersonalAccessToken.objects.get(user=self.user).token, 'limited')
+        self.assertIsNone(cache.get(key))
+
+    @patch('requests.Session.get')
     def test_save_pat_empty_deletes(self, mock_get):
         """Verify empty token deletes existing."""
         PersonalAccessToken.objects.create(user=self.user, token='existing_token')
@@ -757,6 +823,7 @@ class PATManagementTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertFalse(PersonalAccessToken.objects.filter(user=self.user).exists())
+        mock_get.assert_not_called()
 
     def test_delete_pat_success(self):
         """Verify PAT deletion."""

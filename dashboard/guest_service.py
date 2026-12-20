@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from urllib.parse import quote
 
-import requests
 from django.core.cache import cache
 from django.conf import settings
 from django.utils import timezone
@@ -15,12 +14,12 @@ from django.utils.dateparse import parse_datetime
 from .github_client import (
     CIStatus, GitHubClient, PullRequestInfo, PullRequestStack, ReviewStatus, StackLayer, without_stack_layers,
 )
+from .github_transport import GitHubError, GitHubTransport
 from prdash.plugin_api import GITHUB_API_VERSION
 
 
 logger = logging.getLogger(__name__)
 
-GITHUB_REST_API = 'https://api.github.com'
 GUEST_PR_CACHE_SECONDS = 60
 GUEST_ERROR_CACHE_SECONDS = 15
 GUEST_PR_PAGE_SIZE = 50
@@ -37,22 +36,16 @@ class GuestPullRequestInfo(PullRequestInfo):
     has_diff_stats: bool = False
 
 
-def _request_public_api(url, api_version=GITHUB_API_VERSION, **kwargs):
+def _request_public_api(path, api_version=GITHUB_API_VERSION, **kwargs):
     app = settings.SOCIALACCOUNT_PROVIDERS.get('github', {}).get('APP', {})
     client_id = app.get('client_id', '')
     client_secret = app.get('secret', '')
     auth = (client_id, client_secret) if client_id and client_secret and not client_id.startswith('your_') else None
-    kwargs.setdefault('headers', {
-        'Accept': 'application/vnd.github+json',
-        'X-GitHub-Api-Version': api_version,
-        'User-Agent': 'PR-Dashboard-Guest-View',
-    })
-    kwargs.setdefault('timeout', (3, 8))
-    kwargs['auth'] = auth
-    response = requests.get(url, **kwargs)
+    api = GitHubTransport()
+    kwargs.update(headers={'User-Agent': 'PR-Dashboard-Guest-View'}, api_version=api_version, timeout=8)
+    response = api.get(path, auth=auth, **kwargs)
     if response.status_code == 401 and auth:
-        kwargs['auth'] = None
-        response = requests.get(url, **kwargs)
+        response = api.get(path, **kwargs)
     return response
 
 
@@ -72,7 +65,7 @@ def fetch_public_open_pull_requests(owner, name, page=1):
     if cached is not None:
         return cached['pull_requests'], cached['has_next'], cached['error']
 
-    url = f'{GITHUB_REST_API}/repos/{quote(owner, safe="")}/{quote(name, safe="")}/pulls'
+    url = f'repos/{quote(owner, safe="")}/{quote(name, safe="")}/pulls'
     try:
         response = _request_public_api(
             url,
@@ -84,7 +77,7 @@ def fetch_public_open_pull_requests(owner, name, page=1):
                 'page': page,
             },
         )
-    except requests.RequestException:
+    except GitHubError:
         logger.info('Guest GitHub request failed for %s/%s', owner, name)
         return [], False, 'GitHub is temporarily unavailable. Try again shortly.'
 
@@ -261,7 +254,7 @@ def _cached_public_json(url, cache_key, cache_seconds, api_version=GITHUB_API_VE
 
     try:
         response = _request_public_api(url, api_version=api_version)
-    except requests.RequestException:
+    except GitHubError:
         cache.set(cache_key, _GUEST_API_UNAVAILABLE, GUEST_ERROR_CACHE_SECONDS)
         return _GUEST_API_UNAVAILABLE
     if response.status_code != 200:
@@ -283,7 +276,7 @@ def _fetch_public_diff_stats(pr):
         f'{pr.updated_at.isoformat() if pr.updated_at else ""}'
     )
     payload = _cached_public_json(
-        f'{GITHUB_REST_API}/repos/{quote(pr.repo_owner, safe="")}/'
+        f'repos/{quote(pr.repo_owner, safe="")}/'
         f'{quote(pr.repo_name, safe="")}/pulls/{pr.number}',
         cache_key,
         GUEST_PR_DETAILS_CACHE_SECONDS,
@@ -361,7 +354,7 @@ def _fetch_public_ci_status(pr):
         return cached
 
     checks_url = (
-        f'{GITHUB_REST_API}/repos/{quote(pr.head_repo_owner, safe="")}/'
+        f'repos/{quote(pr.head_repo_owner, safe="")}/'
         f'{quote(pr.head_repo_name, safe="")}/commits/{quote(pr.head_sha, safe="")}/check-runs'
     )
     checks = _cached_public_json(
@@ -384,7 +377,7 @@ def _fetch_public_ci_status(pr):
 
     if use_legacy_status:
         status_url = (
-            f'{GITHUB_REST_API}/repos/{quote(pr.repo_owner, safe="")}/'
+            f'repos/{quote(pr.repo_owner, safe="")}/'
             f'{quote(pr.repo_name, safe="")}/commits/{quote(pr.head_sha, safe="")}/status'
         )
         legacy_status = _cached_public_json(
@@ -422,7 +415,7 @@ def _fetch_public_ci_status(pr):
 def _fetch_public_dependency_status(dependency):
     cache_key = f'guest_pr_dependency:{dependency.repo_full_name.casefold()}:{dependency.number}'
     payload = _cached_public_json(
-        f'{GITHUB_REST_API}/repos/{quote(dependency.repo_owner, safe="")}/'
+        f'repos/{quote(dependency.repo_owner, safe="")}/'
         f'{quote(dependency.repo_name, safe="")}/pulls/{dependency.number}',
         cache_key,
         GUEST_PR_CACHE_SECONDS,
@@ -440,7 +433,7 @@ def _fetch_public_dependency_status(dependency):
 def _fetch_public_stacks(owner, name):
     """Map PR numbers of a public repository to the open GitHub stack they belong to."""
     payload = _cached_public_json(
-        f'{GITHUB_REST_API}/repos/{quote(owner, safe="")}/{quote(name, safe="")}/stacks?per_page=100',
+        f'repos/{quote(owner, safe="")}/{quote(name, safe="")}/stacks?per_page=100',
         f'guest_pr_stacks:{owner.casefold()}/{name.casefold()}',
         GUEST_PR_CACHE_SECONDS,
         api_version=GITHUB_STACKS_API_VERSION,

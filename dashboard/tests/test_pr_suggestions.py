@@ -73,8 +73,8 @@ class PullRequestSuggestionTests(TestCase):
 
     @patch('dashboard.github_client.GitHubClient.get_username', return_value='alice')
     @patch('dashboard.github_client.GitHubClient._get_token', return_value='token')
-    @patch('dashboard.github_client.requests.post')
-    @patch('dashboard.pr_suggestions.requests.Session.get')
+    @patch('requests.Session.post')
+    @patch('requests.Session.get')
     def test_saml_blocked_parent_does_not_hide_accessible_forks(self, get, post, token, username):
         TrackedRepository.objects.create(user=self.user, owner='org', name='project')
         data = forks_page([
@@ -109,7 +109,7 @@ class PullRequestSuggestionTests(TestCase):
     @patch('dashboard.github_client.GitHubClient.get_username', return_value='alice')
     @patch('dashboard.github_client.GitHubClient._get_token', return_value='token')
     @patch('dashboard.github_client.GitHubClient._post_graphql')
-    @patch('dashboard.pr_suggestions.requests.Session.get')
+    @patch('requests.Session.get')
     def test_polls_enabled_repositories_and_their_forks(self, get, graphql, token, username):
         tracked = TrackedRepository.objects.create(user=self.user, owner='org', name='project')
         TrackedRepository.objects.create(user=self.user, owner='org', name='second')
@@ -165,7 +165,7 @@ class PullRequestSuggestionTests(TestCase):
     @patch('dashboard.github_client.GitHubClient.get_username', return_value='alice')
     @patch('dashboard.github_client.GitHubClient._get_token', return_value='token')
     @patch('dashboard.github_client.GitHubClient._post_graphql', return_value=forks_page([]))
-    @patch('dashboard.pr_suggestions.requests.Session.get')
+    @patch('requests.Session.get')
     def test_revalidates_activity_and_ignores_ineligible_branches(self, get, graphql, token, username):
         TrackedRepository.objects.create(user=self.user, owner='org', name='project')
         activities = [
@@ -195,7 +195,7 @@ class PullRequestSuggestionTests(TestCase):
 
         def github_get(url, *, params, headers=None, **kwargs):
             if url.endswith('/activity'):
-                activity_headers.append(headers)
+                activity_headers.append(headers.get('If-None-Match'))
                 status = 200 if len(activity_headers) == 1 else 304
                 return Mock(status_code=status, headers={'ETag': '"activity"', 'X-Poll-Interval': '90'},
                             json=lambda: activities)
@@ -220,10 +220,10 @@ class PullRequestSuggestionTests(TestCase):
             self.assertEqual([item['branch'] for item in response.context['suggestions']], ['candidate'])
             clock += 89
             self.assertEqual(self.client.get(self.url).context['suggestions'], response.context['suggestions'])
-            self.assertEqual(activity_headers, [{}])
+            self.assertEqual(activity_headers, [None])
             clock += 1
             self.assertEqual(self.client.get(self.url).context['suggestions'], response.context['suggestions'])
             candidate_prs = [{'number': 3, 'state': 'open'}]
             clock += 10
             self.assertEqual(self.client.get(self.url).context['suggestions'], [])
-        self.assertEqual(activity_headers, [{}, {'If-None-Match': '"activity"'}])
+        self.assertEqual(activity_headers, [None, '"activity"'])

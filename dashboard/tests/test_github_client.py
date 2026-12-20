@@ -4,20 +4,20 @@ from unittest.mock import MagicMock, patch
 
 import requests
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.test import TestCase
 from django.utils import timezone
 
 from dashboard.github_client import (
     CIStatus,
     GRAPHQL_PR_BATCH_SIZE,
-    GRAPHQL_RETRY_ATTEMPTS,
-    GRAPHQL_RETRY_BACKOFF_SECONDS,
     GitHubClient,
     PullRequestInfo,
     ReviewStatus,
     _is_hidden_check,
     _is_unresolved_dependency,
 )
+from dashboard.github_transport import GRAPHQL_RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, summarize_response
 from dashboard.models import PersonalAccessToken
 
 
@@ -243,6 +243,59 @@ class GitHubClientTokenTests(TestCase):
 
         self.assertEqual(token, 'pat_token')
 
+    @patch('requests.Session.get')
+    def test_failed_username_lookup_only_retries_on_a_new_client(self, get):
+        cache.delete(f'github_username:{self.user.id}')
+        self.addCleanup(cache.clear)
+        PersonalAccessToken.objects.create(user=self.user, token='pat_token')
+        get.side_effect = [
+            requests.Timeout(),
+            MagicMock(status_code=200, json=lambda: {'login': 'alice'}),
+        ]
+        client = GitHubClient(self.user)
+        self.assertIsNone(client.get_username())
+        self.assertIsNone(client.get_username())
+        get.assert_called_once()
+        self.assertEqual(GitHubClient(self.user).get_username(), 'alice')
+        self.assertEqual(GitHubClient(self.user).get_username(), 'alice')
+        self.assertEqual(get.call_count, 2)
+
+    @patch('requests.Session.post')
+    @patch('requests.Session.get')
+    def test_parallel_search_and_detail_workers_share_one_token_lookup(self, get, post):
+        PersonalAccessToken.objects.create(user=self.user, token='pat_token')
+        get.return_value = MagicMock(status_code=200)
+        get.return_value.json.return_value = {'items': [{'number': i} for i in range(1, 21)]}
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {'data': {}}
+        client = GitHubClient(self.user)
+
+        with self.assertNumQueries(1):
+            client.get_all_open_prs([('org', 'first'), ('org', 'second')])
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(post.call_count, 2)
+        for call in get.call_args_list + post.call_args_list:
+            self.assertEqual(call.kwargs['headers']['Authorization'], 'Bearer pat_token')
+        for call in post.call_args_list:
+            query = call.kwargs['json']['query']
+            self.assertEqual(query.count('fragment Details on PullRequest'), 1)
+            self.assertLessEqual(query.count('repository(owner:'), 2)
+
+    @patch('requests.Session.get')
+    def test_validate_repo_and_username_use_the_same_credentials(self, get):
+        PersonalAccessToken.objects.create(user=self.user, token='pat_token')
+        get.side_effect = [
+            MagicMock(status_code=200, json=lambda: {'full_name': 'Org/Repo'}),
+            MagicMock(status_code=200, json=lambda: {'login': 'alice'}),
+        ]
+        client = GitHubClient(self.user)
+        with self.assertNumQueries(1):
+            self.assertEqual(client.validate_repo('org', 'repo'), (True, 'Found: Org/Repo'))
+            self.assertEqual(client._get_username_from_api(), 'alice')
+        self.assertEqual([call.args[0] for call in get.call_args_list], [
+            'https://api.github.com/repos/org/repo', 'https://api.github.com/user',
+        ])
+
     @patch('allauth.socialaccount.models.SocialToken')
     def test_get_token_falls_back_to_oauth(self, mock_social_token):
         """Verify OAuth used when no PAT."""
@@ -271,22 +324,20 @@ class GitHubClientErrorHandlingTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username='testuser', password='testpass')
         self.client = GitHubClient(self.user)
+        self.client._get_token = MagicMock(return_value='token')
+        self.addCleanup(cache.clear)
 
-    def test_handle_api_error_rate_limit(self):
-        """Verify rate limit handling."""
-        from github import RateLimitExceededException
+    @patch('requests.Session.get')
+    def test_handle_api_error_rate_limit(self, get):
+        get.return_value = MagicMock(status_code=403, headers={'X-RateLimit-Remaining': '0'})
 
-        error = RateLimitExceededException(403, {}, {})
-        self.client._handle_api_error(error, 'owner', 'repo')
+        self.client._search_prs('query', 'owner', 'repo')
+        self.assertIn('owner/repo', self.client.warnings[0])
 
-        self.assertIn('owner/repo', self.client._rate_limited_repos)
-
-    def test_handle_api_error_404(self):
-        """Verify not found handling."""
-        error = MagicMock()
-        error.status = 404
-        self.client._handle_api_error(error, 'owner', 'repo')
-
+    @patch('requests.Session.get')
+    def test_handle_api_error_404(self, get):
+        get.return_value = MagicMock(status_code=404)
+        self.client._search_prs('query', 'owner', 'repo')
         self.assertIn('Repository not found', self.client.errors[0])
 
     def test_grouped_errors_formatting(self):
@@ -299,16 +350,18 @@ class GitHubClientErrorHandlingTests(TestCase):
         self.assertIn('org/repo1', errors[0])
         self.assertIn('org/repo2', errors[0])
 
-    def test_is_rate_limit_error_403(self):
-        """Verify rate limit detection from 403 error."""
-        error = MagicMock()
-        error.status = 403
-        error.data = {'message': 'API rate limit exceeded'}
+    @patch('requests.Session.get')
+    def test_is_rate_limit_error_403(self, get):
+        get.return_value = MagicMock(status_code=403, headers={})
+        get.return_value.json.return_value = {'message': 'API rate limit exceeded'}
 
-        self.assertTrue(self.client._is_rate_limit_error(error))
+        self.client._search_prs('query', 'owner', 'repo')
+        self.client._search_prs('query', 'owner', 'other')
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(self.client.warnings, ['Rate limit hit. Not loaded: owner/other, owner/repo'])
 
-    @patch('dashboard.github_client.time.sleep')
-    @patch('dashboard.github_client.requests.post')
+    @patch('dashboard.github_transport.time.sleep')
+    @patch('requests.Session.post')
     def test_post_graphql_retries_truncated_response(self, mock_post, mock_sleep):
         response = MagicMock(status_code=200)
         response.json.return_value = {'data': {'viewer': {'login': 'testuser'}}}
@@ -317,22 +370,22 @@ class GitHubClientErrorHandlingTests(TestCase):
             response,
         ]
 
-        data = self.client._post_graphql('query { viewer { login } }', token='token')
+        data = self.client._post_graphql('query { viewer { login } }')
 
         self.assertEqual(data, {'data': {'viewer': {'login': 'testuser'}}})
         self.assertEqual(mock_post.call_count, 2)
         mock_sleep.assert_called_once()
         delay = mock_sleep.call_args[0][0]
-        self.assertGreaterEqual(delay, GRAPHQL_RETRY_BACKOFF_SECONDS)
-        self.assertLess(delay, 2 * GRAPHQL_RETRY_BACKOFF_SECONDS)
+        self.assertGreaterEqual(delay, RETRY_BACKOFF_SECONDS)
+        self.assertLess(delay, 2 * RETRY_BACKOFF_SECONDS)
 
-    @patch('dashboard.github_client.time.sleep')
-    @patch('dashboard.github_client.requests.post')
+    @patch('dashboard.github_transport.time.sleep')
+    @patch('requests.Session.post')
     def test_fetch_prs_batch_graphql_splits_on_exhausted_retries(self, mock_post, mock_sleep):
         """A batch that keeps failing is split in half and retried, instead of dropping all PRs."""
         ok_response = MagicMock(status_code=200)
         ok_response.json.return_value = {
-            'data': {'repository': {'pr0': {'number': 1, 'title': 'ok'}}},
+            'data': {'r0': {'pr0': {'number': 1, 'title': 'ok'}}},
         }
         transient_response = MagicMock(status_code=502)
         transient_response.text = 'bad gateway'
@@ -340,36 +393,84 @@ class GitHubClientErrorHandlingTests(TestCase):
         # Whole batch of 2 fails every attempt; each half-batch of 1 succeeds immediately.
         mock_post.side_effect = [transient_response] * GRAPHQL_RETRY_ATTEMPTS + [ok_response, ok_response]
 
-        with patch.object(self.client, '_get_token', return_value='token'), \
-                patch.object(self.client, '_parse_pr_from_graphql', side_effect=lambda data, o, n: data), \
-                patch.object(self.client, '_paginate_pr_review_connections'), \
-                patch.object(self.client, '_attach_dependency_statuses'):
-            result = self.client._fetch_prs_batch_graphql('owner', 'repo', [1, 2])
+        with patch.object(self.client, '_parse_pr_from_graphql', side_effect=lambda data, o, n: data):
+            with patch.object(self.client, '_attach_dependency_statuses'):
+                result = self.client._fetch_multi_repo_prs({('owner', 'repo'): [1, 2]})
 
         self.assertEqual(len(result), 2)
+        self.assertEqual(self.client.warnings, [])
 
-    @patch('dashboard.github_client.time.sleep')
-    @patch('dashboard.github_client.requests.post')
+    @patch('dashboard.github_transport.time.sleep')
+    @patch('requests.Session.post')
     def test_fetch_pr_batch_multi_repo_splits_on_exhausted_retries(self, mock_post, mock_sleep):
         """A multi-repo batch that keeps failing is split in half and retried."""
         ok_response = MagicMock(status_code=200)
         ok_response.json.return_value = {
-            'data': {'r0': {'pullRequest': {'number': 1, 'title': 'ok'}}},
+            'data': {'r0': {'pr0': {'number': 1, 'title': 'ok'}}},
         }
         transient_response = MagicMock(status_code=504)
         transient_response.text = 'gateway timeout'
         transient_response.headers = {}
         mock_post.side_effect = [transient_response] * GRAPHQL_RETRY_ATTEMPTS + [ok_response, ok_response]
 
-        with patch.object(self.client, '_get_token', return_value='token'), \
-                patch.object(self.client, '_parse_pr_from_graphql', side_effect=lambda data, o, n: data), \
-                patch.object(self.client, '_paginate_pr_review_connections'):
+        with patch.object(self.client, '_parse_pr_from_graphql', side_effect=lambda data, o, n: data):
             result = self.client._fetch_pr_batch_multi_repo([
                 ('owner', 'repo1', 1),
                 ('owner', 'repo2', 2),
             ])
 
         self.assertEqual(len(result), 2)
+
+    @patch('requests.Session.post')
+    def test_grouped_query_maps_each_pull_request_to_its_repository(self, post):
+        def pr(number):
+            return {
+                'number': number, 'title': 'test', 'url': 'https://github.com/',
+                'author': {'login': 'alice', 'avatarUrl': ''},
+                'createdAt': '2026-01-01T10:00:00Z', 'updatedAt': '2026-01-01T10:00:00Z',
+            }
+
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {'data': {
+            'r1': {'pr1': pr(1)}, 'r0': {'pr2': pr(2), 'pr0': pr(1)},
+        }}
+        result = self.client._fetch_pr_batch_multi_repo([('o', 'a', 1), ('o', 'b', 1), ('o', 'a', 2)])
+        self.assertEqual([(pr.repo_name, pr.number) for pr in result], [('a', 1), ('b', 1), ('a', 2)])
+        query = post.call_args.kwargs['json']['query']
+        self.assertEqual(query.count('repository('), 2)
+        self.assertEqual(query.count('pullRequest('), 3)
+        self.assertEqual(self.client.warnings, [])
+
+    @patch('requests.Session.post')
+    def test_permanent_failures_never_split_batches(self, post):
+        for status in (401, 403, 422, 429):
+            with self.subTest(status=status):
+                post.reset_mock()
+                post.return_value = MagicMock(status_code=status, headers={}, json=lambda: {'message': 'denied'})
+                result = self.client._fetch_multi_repo_prs({('org', 'repo'): [1, 2, 3]})
+                self.assertEqual(result, [])
+                post.assert_called_once()
+        self.assertTrue(self.client.errors)
+        self.assertTrue(self.client.warnings)
+
+    @patch('dashboard.github_transport.time.sleep')
+    @patch('requests.Session.post')
+    def test_outage_cannot_repeatedly_subdivide_batches(self, post, sleep):
+        post.return_value = MagicMock(status_code=504)
+        result = self.client._fetch_multi_repo_prs({('org', 'repo'): list(range(1, 26))})
+        self.assertEqual(result, [])
+        self.assertEqual(post.call_count, GRAPHQL_RETRY_ATTEMPTS + 2)
+        self.assertEqual(len(self.client.warnings), 1)
+
+    @patch('requests.Session.post')
+    def test_repeated_review_cursor_stops_without_appending_duplicate_reviews(self, post):
+        reviews = {'nodes': [{'state': 'APPROVED'}], 'pageInfo': {'hasNextPage': True, 'endCursor': 'same'}}
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {'data': {'p0': {'pullRequest': {'reviews': reviews}}}}
+        self.client._paginate_pr_review_connections_batch([({'number': 1, 'reviews': reviews}, 'org', 'repo')])
+        post.assert_called_once()
+        self.assertEqual(len(reviews['nodes']), 1)
+        self.assertTrue(self.client.warnings)
 
 
 class GitHubClientCIStatusParsingTests(TestCase):
@@ -596,7 +697,7 @@ class GitHubClientReviewPaginationTests(TestCase):
             },
         ]
 
-        client._paginate_pr_review_connections(pr_data, 'owner', 'repo')
+        client._paginate_pr_review_connections_batch([(pr_data, 'owner', 'repo')])
         status = client._parse_review_status_from_graphql(pr_data)
 
         self.assertEqual(status.state, 'changes_requested')
@@ -608,6 +709,7 @@ class GitHubClientReviewPaginationTests(TestCase):
     @patch.object(GitHubClient, '_post_graphql')
     def test_overflow_pages_are_batched_across_prs(self, mock_post_graphql):
         client = GitHubClient(user=None)
+        client._get_token = MagicMock(return_value='token')
         pr_nodes = [
             {
                 'number': 41,
@@ -665,10 +767,7 @@ class GitHubClientReviewPaginationTests(TestCase):
         mock_post_graphql.side_effect = [
             {
                 'data': {
-                    'repository': {
-                        'pr0': pr_nodes[0],
-                        'pr1': pr_nodes[1],
-                    }
+                    'r0': {'pr0': pr_nodes[0], 'pr1': pr_nodes[1]},
                 }
             },
             overflow_response,
@@ -676,7 +775,7 @@ class GitHubClientReviewPaginationTests(TestCase):
 
         with patch.object(client, '_parse_pr_from_graphql', side_effect=lambda data, owner, name: data), \
                 patch.object(client, '_attach_dependency_statuses'):
-            results = client._fetch_prs_batch_graphql('owner', 'repo', [41, 42])
+            results = client._fetch_multi_repo_prs({('owner', 'repo'): [41, 42]})
 
         self.assertEqual(len(results), 2)
         self.assertEqual(mock_post_graphql.call_count, 2)
@@ -811,15 +910,12 @@ class GitHubClientReviewStateFilterTests(TestCase):
 class GitHubClientResponseSummarizationTests(TestCase):
     """Tests for response summarization."""
 
-    def setUp(self):
-        self.client = GitHubClient(user=None)
-
     def test_summarize_response_json_error(self):
         """Verify JSON error extraction."""
         response = MagicMock()
         response.json.return_value = {'message': 'Bad credentials'}
 
-        summary = self.client._summarize_response(response)
+        summary = summarize_response(response)
 
         self.assertEqual(summary, 'Bad credentials')
 
@@ -830,7 +926,7 @@ class GitHubClientResponseSummarizationTests(TestCase):
         response.text = '<html><body>Error</body></html>'
         response.headers = {'Content-Type': 'text/html'}
 
-        summary = self.client._summarize_response(response)
+        summary = summarize_response(response)
 
         self.assertEqual(summary, 'HTML error page omitted')
 
@@ -841,7 +937,7 @@ class GitHubClientResponseSummarizationTests(TestCase):
         response.text = ''
         response.headers = {}
 
-        summary = self.client._summarize_response(response)
+        summary = summarize_response(response)
 
         self.assertEqual(summary, 'empty response body')
 
@@ -861,7 +957,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         response.json.return_value = {'items': []}
         return response
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_get_all_merged_prs_issues_one_search_call(self, mock_get):
         mock_get.return_value = self._empty_search_response()
 
@@ -870,7 +966,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(result, [])
         self.assertEqual(mock_get.call_count, 1)
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_get_all_assigned_prs_issues_one_search_call(self, mock_get):
         mock_get.return_value = self._empty_search_response()
 
@@ -879,7 +975,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(result, [])
         self.assertEqual(mock_get.call_count, 1)
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_get_all_review_requests_issues_one_search_call(self, mock_get):
         mock_get.return_value = self._empty_search_response()
 
@@ -888,7 +984,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(result, [])
         self.assertEqual(mock_get.call_count, 1)
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_get_all_review_requests_include_all_issues_two_search_calls(self, mock_get):
         mock_get.return_value = self._empty_search_response()
 
@@ -897,7 +993,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(result, [])
         self.assertEqual(mock_get.call_count, 2)
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_get_all_review_requests_include_all_unions_pending_and_reviewed(self, mock_get):
         def fake_get(url, params=None, headers=None, timeout=None):
             response = MagicMock(status_code=200)
@@ -909,15 +1005,15 @@ class GitHubClientConsolidatedSearchTests(TestCase):
             return response
 
         mock_get.side_effect = fake_get
-        self.client._fetch_prs_multi_repo_graphql = MagicMock(return_value=[])
+        self.client._fetch_multi_repo_prs = MagicMock(return_value=[])
 
         self.client.get_all_review_requests(self.repos, include_all=True)
 
-        self.client._fetch_prs_multi_repo_graphql.assert_called_once_with(
-            {('org', 'repo1'): [1, 2]}, progress=None
+        self.client._fetch_multi_repo_prs.assert_called_once_with(
+            {('org', 'repo1'): [1, 2]}
         )
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_search_prs_consolidated_paginates_past_first_page(self, mock_get):
         """A full first page must not silently truncate results at 100."""
         full_page = MagicMock(status_code=200)
@@ -938,7 +1034,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(mock_get.call_count, 2)
         self.assertEqual(result[('org', 'repo1')], list(range(101)))
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_search_prs_consolidated_scopes_query_to_tracked_repos(self, mock_get):
         mock_get.return_value = self._empty_search_response()
 
@@ -950,7 +1046,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         )
 
     @patch('dashboard.github_client.SEARCH_QUERY_MAX_LENGTH', 50)
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_search_prs_consolidated_skips_repo_scope_for_long_queries(self, mock_get):
         mock_get.return_value = self._empty_search_response()
 
@@ -958,7 +1054,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
 
         self.assertEqual(mock_get.call_args.kwargs['params']['q'], 'is:pr is:open author:testuser')
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_search_prs_consolidated_retries_unscoped_when_repo_scope_rejected(self, mock_get):
         mock_get.side_effect = [MagicMock(status_code=422), self._empty_search_response()]
 
@@ -968,7 +1064,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(mock_get.call_args.kwargs['params']['q'], 'is:pr is:open author:testuser')
         self.assertEqual(self.client.warnings, [])
 
-    @patch('dashboard.github_client.requests.get')
+    @patch('requests.Session.get')
     def test_search_prs_consolidated_non_rate_limit_403_reports_error(self, mock_get):
         response = MagicMock(status_code=403, text='SAML SSO enforcement required')
         response.json.side_effect = ValueError
@@ -979,6 +1075,48 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         self.assertEqual(result, {})
         self.assertTrue(self.client.errors)
 
+    @patch('requests.Session.get')
+    def test_full_pages_stop_at_the_search_cap(self, get):
+        def page(url, params, **kwargs):
+            start = (params['page'] - 1) * 100
+            self.assertLess(start, 1000)
+            return MagicMock(status_code=200, json=lambda: {'items': [{'number': start + i} for i in range(100)]})
+
+        get.side_effect = page
+        self.assertEqual(self.client._search_prs('query', 'org', 'repo'), list(range(1000)))
+        self.assertEqual(get.call_count, 10)
+
+    @patch('requests.Session.get')
+    def test_duplicate_search_hits_do_not_count_toward_limit(self, get):
+        def item(repo, number):
+            return {'number': number, 'repository_url': f'https://api.github.com/repos/org/{repo}'}
+
+        get.return_value = MagicMock(status_code=200)
+        get.return_value.json.return_value = {'items': [
+            item('other', 1), item('repo1', 42), item('Repo1', 42), item('repo2', 42), item('repo2', 43),
+        ]}
+        result = self.client._search_prs_consolidated('query', self.repos, limit=2)
+        self.assertEqual(result, {('org', 'repo1'): [42], ('org', 'repo2'): [42]})
+
+    @patch('requests.Session.get')
+    def test_unreadable_later_page_keeps_rows_and_warns(self, get):
+        get.side_effect = [
+            MagicMock(status_code=200, json=lambda: {'items': [{'number': i} for i in range(100)]}),
+            MagicMock(status_code=200, json=lambda: {'items': None}),
+        ]
+        self.assertEqual(self.client._search_prs('query', 'org', 'repo'), list(range(100)))
+        self.assertIn('org/repo', self.client.warnings[0])
+
+    @patch('requests.Session.get')
+    def test_assigned_issue_search_uses_the_same_pagination_and_filters_pull_requests(self, get):
+        issue = {'number': 1, 'created_at': '2026-01-01T10:00:00Z', 'updated_at': '2026-01-01T10:01:00Z'}
+        get.return_value = MagicMock(status_code=200)
+        pr = {**issue, 'number': 2, 'pull_request': {'id': 2}}
+        get.return_value.json.return_value = {'items': [issue, issue, pr]}
+        issues = self.client.get_assigned_issues([('org', 'repo')], state='closed')
+        self.assertEqual([issue.number for issue in issues], [1])
+        self.assertEqual(get.call_args.kwargs['params']['q'], 'repo:org/repo is:issue is:closed assignee:testuser')
+
 
 class GitHubClientBatchFetchConcurrencyTests(TestCase):
     """Verify PR-detail batches are fetched in parallel, not one after another."""
@@ -987,6 +1125,7 @@ class GitHubClientBatchFetchConcurrencyTests(TestCase):
 
     def setUp(self):
         self.client = GitHubClient(user=None)
+        self.client._get_token = MagicMock(return_value='token')
 
     def test_fetch_prs_multi_repo_graphql_runs_batches_concurrently(self):
         pr_data = {('org', 'repo1'): list(range(GRAPHQL_PR_BATCH_SIZE * 3))}  # 3 batches
@@ -999,7 +1138,7 @@ class GitHubClientBatchFetchConcurrencyTests(TestCase):
         self.client._fetch_pr_batch_multi_repo = MagicMock(side_effect=slow_batch)
 
         start = time.monotonic()
-        self.client._fetch_prs_multi_repo_graphql(pr_data)
+        self.client._fetch_multi_repo_prs(pr_data)
         elapsed = time.monotonic() - start
 
         self.assertEqual(self.client._fetch_pr_batch_multi_repo.call_count, 3)
@@ -1009,19 +1148,17 @@ class GitHubClientBatchFetchConcurrencyTests(TestCase):
         pr_numbers = list(range(GRAPHQL_PR_BATCH_SIZE * 3))  # 3 batches
         sleep_seconds = self.SLEEP_SECONDS
 
-        original = GitHubClient._fetch_prs_batch_graphql
-
-        def slow_fetch(client_self, owner, name, numbers):
-            if len(numbers) > GRAPHQL_PR_BATCH_SIZE:
-                return original(client_self, owner, name, numbers)
+        def slow_fetch(batch):
             time.sleep(sleep_seconds)
             return []
 
-        with patch.object(GitHubClient, '_fetch_prs_batch_graphql', slow_fetch):
+        self.client._search_prs_consolidated = MagicMock(return_value={('org', 'repo1'): pr_numbers})
+        with patch.object(self.client, '_fetch_pr_batch_multi_repo', side_effect=slow_fetch) as fetch:
             start = time.monotonic()
-            self.client._fetch_prs_batch_graphql('org', 'repo1', pr_numbers)
+            self.client.get_user_prs_for_repo('org', 'repo1', author='alice')
             elapsed = time.monotonic() - start
 
+        self.assertEqual(fetch.call_count, 3)
         self.assertLess(elapsed, sleep_seconds * 2)
 
 
@@ -1035,7 +1172,9 @@ def search_rows(*rows):
 class GitHubClientOpenPrsTests(TestCase):
 
     def _client(self):
-        return GitHubClient(user=None)
+        client = GitHubClient(user=None)
+        client._get_token = MagicMock(return_value='token')
+        return client
 
     def test_get_all_open_prs_searches_each_repo_with_qualifiers(self):
         client = self._client()
