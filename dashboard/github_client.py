@@ -5,7 +5,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from typing import Any, Callable, Optional
 from urllib.parse import quote
@@ -46,6 +46,45 @@ MARKDOWN_PULL_REQUEST_LINK_RE = re.compile(
     r'\[[^\]]*\]\((https?://github\.com/[a-z0-9-]+/[a-z0-9_.-]+/(?:pull|pulls)/\d+)\)',
     re.IGNORECASE,
 )
+
+PR_CI_FIELDS = '''
+    commits(last: 1) {
+        nodes {
+            commit {
+                committedDate
+                statusCheckRollup {
+                    state
+                    contexts(first: 100) {
+                        totalCount
+                        nodes {
+                            ... on CheckRun {
+                                conclusion
+                                checkSuite {
+                                    workflowRun {
+                                        databaseId
+                                        runNumber
+                                        workflow {
+                                            name
+                                        }
+                                    }
+                                }
+                            }
+                            ... on StatusContext {
+                                state
+                            }
+                        }
+                    }
+                }
+                checkSuites(first: 100) {
+                    nodes {
+                        status
+                        conclusion
+                    }
+                }
+            }
+        }
+    }
+'''
 
 PR_GRAPHQL_FIELDS = '''
     number
@@ -112,42 +151,7 @@ PR_GRAPHQL_FIELDS = '''
             color
         }
     }
-    commits(last: 1) {
-        nodes {
-            commit {
-                committedDate
-                statusCheckRollup {
-                    state
-                    contexts(first: 100) {
-                        totalCount
-                        nodes {
-                            ... on CheckRun {
-                                conclusion
-                                checkSuite {
-                                    workflowRun {
-                                        databaseId
-                                        runNumber
-                                        workflow {
-                                            name
-                                        }
-                                    }
-                                }
-                            }
-                            ... on StatusContext {
-                                state
-                            }
-                        }
-                    }
-                }
-                checkSuites(first: 100) {
-                    nodes {
-                        status
-                        conclusion
-                    }
-                }
-            }
-        }
-    }
+''' + PR_CI_FIELDS + '''
     reviewDecision
     reviews(first: 100) {
         pageInfo {
@@ -1027,13 +1031,15 @@ class GitHubClient:
                     if not cursor:
                         continue
                     part = page.get(connection_name) or {}
-                    if not isinstance(part.get('nodes'), list) or self._next_cursor(part) == cursor:
+                    next_cursor = self._next_cursor(part)
+                    has_more = (part.get('pageInfo') or {}).get('hasNextPage')
+                    if not isinstance(part.get('nodes'), list) or (has_more and next_cursor in (None, cursor)):
                         self._add_warning('GitHub returned an incomplete review page', f'{owner}/{name}')
                         connection['pageInfo'] = {}
                         continue
                     connection.setdefault('nodes', []).extend(part['nodes'])
                     connection['pageInfo'] = part.get('pageInfo') or {}
-                    pending = pending or bool(self._next_cursor(connection))
+                    pending = pending or bool(next_cursor)
                 if pending:
                     next_pending.append((pr, owner, name))
         return next_pending
@@ -1975,241 +1981,217 @@ class GitHubClient:
             prs, username, lambda state: state in ('COMMENTED', 'CHANGES_REQUESTED')
         )
 
-    def get_reviews_for_stats(self, repos: list[tuple[str, str]], username: str, days: int = 30) -> dict:
-        """Get review statistics for a user across repos.
-
-        Returns dict with:
-        - reviews_given: count of reviews the user has given
-        - reviews_received: count of reviews received on user's PRs
-        - avg_turnaround_hours: average time to first review
-        - top_reviewers: list of {username, avatar_url, count} for PRs user reviewed
-        - top_reviewed_by: list of {username, avatar_url, count} for who reviews user's PRs
-        """
-        empty_result = {
-            'reviews_given': 0,
-            'reviews_received': 0,
-            'avg_turnaround_hours': 0.0,
-            'top_reviewers': [],
-            'top_reviewed_by': [],
-        }
-        if not repos or not username:
-            return empty_result
-
-        if not self._api:
-            return empty_result
-
-        from datetime import datetime, timedelta, timezone
-        from collections import defaultdict
-
-        if days == -1:
-            cutoff_iso = '2000-01-01T00:00:00Z'
-        else:
-            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-            cutoff_iso = cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')
-
-        reviews_given_to = defaultdict(lambda: {'count': 0, 'avatar': ''})  # username -> {count, avatar}
-        reviews_received_from = defaultdict(lambda: {'count': 0, 'avatar': ''})  # username -> {count, avatar}
-        reviews_given_count = 0
-        reviews_received_count = 0
-        total_turnaround = 0.0
-        turnaround_count = 0
-
-        def _paginate_search(
-            owner: str, name: str, search_query: str, node_fields: str, operation: str
-        ) -> list:
-            """Page through a GraphQL search, returning all PullRequest nodes."""
-            nodes: list = []
+    def _stats_search(self, repos, qualifiers, fields):
+        """Fetch compact PR rows, continuing past the search cap in creation order."""
+        scope = ' '.join(f'repo:{owner}/{name}' for owner, name in repos.values())
+        base = f'is:pr {qualifiers} {scope} sort:created-desc'
+        rows = {}
+        before = None
+        while True:
+            search_query = base if before is None else f'{base} created:<={before}'
             cursor = None
-            for _ in range(MAX_SEARCH_RESULTS // SEARCH_PAGE_SIZE):
+            count = 0
+            while True:
                 after = f', after: {json.dumps(cursor)}' if cursor else ''
                 query = f'''
                     query {{
-                        search(
-                            query: {json.dumps(search_query)},
-                            type: ISSUE, first: {SEARCH_PAGE_SIZE}{after}
-                        ) {{
+                        search(query: {json.dumps(search_query)}, type: ISSUE, first: {SEARCH_PAGE_SIZE}{after}) {{
+                            issueCount
                             pageInfo {{ hasNextPage endCursor }}
                             nodes {{
                                 ... on PullRequest {{
-                                    {node_fields}
+                                    number createdAt repository {{ nameWithOwner }}
+                                    {fields}
                                 }}
                             }}
                         }}
                     }}
                 '''
-                data = self._post_graphql(
-                    query, owner=owner, name=name, operation=operation,
-                )
-                if data is None:
+                result = self._post_graphql(query, operation='PR statistics', ignore_error=_is_hidden_check)
+                if not result or result.get('errors'):
+                    raise GitHubError(' '.join(self.errors + self.warnings) or 'GitHub search failed')
+                search = result['data'].get('search')
+                if not search or not isinstance(search.get('nodes'), list):
+                    raise GitHubError('GitHub returned an incomplete statistics page')
+                for pr in search['nodes']:
+                    if not pr:
+                        raise GitHubError('GitHub returned an incomplete pull request')
+                    repo = repos.get(pr['repository']['nameWithOwner'].casefold())
+                    if repo:
+                        rows[repo, pr['number']] = (pr, *repo)
+                count += len(search['nodes'])
+                if count >= search['issueCount']:
+                    return list(rows.values())
+                if count >= MAX_SEARCH_RESULTS:
                     break
-                search = data['data'].get('search') or {}
-                nodes.extend(node for node in search.get('nodes') or [] if isinstance(node, dict))
-                page_info = search.get('pageInfo') or {}
-                if not page_info.get('hasNextPage'):
-                    break
-                next_cursor = page_info.get('endCursor')
-                if not next_cursor or next_cursor == cursor:
-                    break
+                next_cursor = self._next_cursor(search)
+                if not next_cursor or next_cursor == cursor or not search['nodes']:
+                    raise GitHubError('GitHub returned an incomplete statistics page')
                 cursor = next_cursor
-            if len(nodes) >= MAX_SEARCH_RESULTS:
-                logger.warning(
-                    "%s hit the %d-result cap for %s/%s; review stats may be truncated",
-                    operation, MAX_SEARCH_RESULTS, owner, name,
-                )
-            self._paginate_pr_review_connections_batch([(pr, owner, name) for pr in nodes])
-            return nodes
 
-        received_fields = '''
-            number
-            createdAt
+            # Include ties at the boundary, deduplicating by repository and number.
+            oldest = search['nodes'][-1]['createdAt']
+            if before and oldest >= before:
+                raise GitHubError('GitHub search could not return all statistics')
+            before = oldest
+
+    def _stats_queries(self, repos, queries):
+        """Consolidate tracked repositories and run independent searches in parallel."""
+        results = {kind: [] for kind in queries}
+        if not repos:
+            return results
+        if not self._api:
+            raise GitHubError('GitHub authentication required')
+        tracked = {f'{owner}/{name}'.casefold(): (owner, name) for owner, name in repos}
+        groups = []
+        group = {}
+        length = 0
+        extra = len('is:pr  sort:created-desc created:<=2000-01-01T00:00:00Z')
+        limit = SEARCH_QUERY_MAX_LENGTH - extra - max(len(qualifiers) for qualifiers, _ in queries.values())
+        for key, repo in tracked.items():
+            size = len(key) + len('repo: ')
+            if group and length + size > limit:
+                groups.append(group)
+                group = {}
+                length = 0
+            group[key] = repo
+            length += size
+        if group:
+            groups.append(group)
+
+        def fetch(job):
+            kind, group = job
+            return self._stats_search(group, *queries[kind])
+
+        jobs = [(kind, group) for group in groups for kind in queries]
+        for (kind, _), rows in self._fetch_concurrently(jobs, fetch):
+            results[kind].extend(rows)
+        return results
+
+    @staticmethod
+    def _stats_cutoff(days):
+        if days == -1:
+            return None
+        return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+
+    def get_prs_for_stats(self, repos: list[tuple[str, str]], days: int = 30) -> list[dict]:
+        """Get current open PRs and possible open/merge events in the selected window."""
+        if not repos:
+            return []
+        username = self.get_username()
+        if not username:
+            raise GitHubError('GitHub username unavailable')
+        cutoff = self._stats_cutoff(days)
+        closed_since = f' closed:>={cutoff.date()}' if cutoff else ''
+        fields = 'state mergedAt updatedAt additions deletions title url'
+        results = self._stats_queries(repos, {
+            'closed': (f'author:{username} is:closed{closed_since}', fields),
+            'open': (f'author:{username} is:open', f'{fields} {PR_CI_FIELDS}'),
+        })
+
+        # A PR can appear in both searches if its state changes. Prefer the
+        # latest node, using the open query with CI details to break ties.
+        latest = {}
+        for rows in results.values():
+            for pr, owner, name in rows:
+                key = (owner, name, pr['number'])
+                if key in latest and latest[key]['updatedAt'] > pr['updatedAt']:
+                    continue
+                latest[key] = pr
+
+        prs = []
+        for (owner, name, _), pr in latest.items():
+            created = self._graphql_timestamp(pr['createdAt'])
+            merged = self._graphql_timestamp(pr['mergedAt'])
+            is_open = pr['state'] == 'OPEN'
+            if not is_open and cutoff and created < cutoff and (not merged or merged < cutoff):
+                continue
+            row = {
+                'repo_owner': owner, 'repo_name': name, 'created_at': created, 'merged_at': merged,
+                'additions': pr['additions'], 'deletions': pr['deletions'], 'is_open': is_open,
+            }
+            if is_open:
+                row.update(title=pr['title'], url=pr['url'], ci_status=self._parse_ci_status_from_graphql(pr).state)
+            prs.append(row)
+        return prs
+
+    def get_reviews_for_stats(self, repos: list[tuple[str, str]], username: str, days: int = 30) -> dict:
+        """Count each reviewer once per PR in the window, using submitted reviews only."""
+        cutoff = self._stats_cutoff(days)
+        updated = f' updated:>={cutoff.date()}' if cutoff else ''
+        reviews = '''
             reviews(first: 100) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {
-                    author { login avatarUrl }
-                    submittedAt
-                }
+                pageInfo { hasNextPage endCursor }
+                nodes { author { login avatarUrl } state submittedAt }
             }
         '''
+        if repos and not username:
+            raise GitHubError('GitHub username unavailable')
+        results = self._stats_queries(repos, {
+            'received': (f'author:{username}{updated}', reviews),
+            'given': (f'reviewed-by:{username} -author:{username}{updated}', 'author { login avatarUrl } ' + reviews),
+        })
+        rows = results['received'] + results['given']
+        for pr, _, _ in rows:
+            connection = pr.get('reviews') or {}
+            if not isinstance(connection.get('nodes'), list) or (
+                connection['pageInfo']['hasNextPage'] and not self._next_cursor(connection)
+            ):
+                raise GitHubError('GitHub returned an incomplete review page')
+        self._paginate_pr_review_connections_batch(rows)
+        if self.errors or self.warnings:
+            raise GitHubError(' '.join(self.errors + self.warnings))
 
-        given_fields = '''
-            number
-            author { login avatarUrl }
-            reviews(first: 100) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {
-                    author { login }
-                }
-            }
-        '''
+        def record(counts, author):
+            key = author['login'].casefold()
+            entry = counts.setdefault(key, {
+                'username': author['login'], 'avatar_url': author.get('avatarUrl', ''), 'count': 0,
+            })
+            entry['count'] += 1
 
-        def _fetch_received(owner: str, name: str) -> list:
-            return _paginate_search(
-                owner, name,
-                f"repo:{owner}/{name} is:pr author:{username} updated:>{cutoff_iso[:10]}",
-                received_fields,
-                'Review stats received GraphQL query',
-            )
+        def top(counts):
+            return sorted(counts.values(), key=lambda row: (-row['count'], row['username'].casefold()))[:10]
 
-        def _fetch_given(owner: str, name: str) -> list:
-            return _paginate_search(
-                owner, name,
-                f"repo:{owner}/{name} is:pr reviewed-by:{username} updated:>{cutoff_iso[:10]}",
-                given_fields,
-                'Review stats given GraphQL query',
-            )
+        def submitted_reviews(pr):
+            for review in pr['reviews']['nodes']:
+                if review and review.get('author') and review.get('state') != 'PENDING':
+                    submitted = self._graphql_timestamp(review.get('submittedAt'))
+                    if submitted:
+                        yield review['author'], submitted
 
-        def fetch_stats(job):
-            kind, owner, name = job
-            fetch = _fetch_received if kind == 'received' else _fetch_given
-            return fetch(owner, name)
-
-        jobs = [(kind, owner, name) for owner, name in repos for kind in ('received', 'given')]
-        received_by_repo = {}
-        given_by_repo = {}
-        for (kind, owner, name), result in self._fetch_concurrently(jobs, fetch_stats):
-            by_repo = received_by_repo if kind == 'received' else given_by_repo
-            by_repo[(owner, name)] = result
-
-        # Aggregate reviews received (PRs the user authored)
-        for prs in received_by_repo.values():
-            for pr in prs:
-                if not pr:
+        user = (username or '').casefold()
+        received = {}
+        given = {}
+        turnarounds = []
+        for pr, _, _ in results['received']:
+            seen = set()
+            first = None
+            for author, submitted in submitted_reviews(pr):
+                key = author['login'].casefold()
+                if key == user:
                     continue
-                reviews = pr.get('reviews', {}).get('nodes', [])
-                pr_created = pr.get('createdAt')
+                first = min(first, submitted) if first else submitted
+                if (not cutoff or submitted >= cutoff) and key not in seen:
+                    seen.add(key)
+                    record(received, author)
+            if first and (not cutoff or first >= cutoff):
+                created = self._graphql_timestamp(pr['createdAt'])
+                turnarounds.append((first - created).total_seconds() / 3600)
 
-                seen_reviewers = set()
-                first_review_time = None
-
-                for review in reviews:
-                    if not review or not review.get('author'):
-                        continue
-                    reviewer = review['author']['login']
-                    avatar = review['author'].get('avatarUrl', '')
-                    submitted = review.get('submittedAt')
-
-                    if reviewer == username:
-                        continue  # Skip self-reviews
-
-                    if reviewer not in seen_reviewers:
-                        seen_reviewers.add(reviewer)
-                        reviews_received_from[reviewer]['count'] += 1
-                        if avatar:
-                            reviews_received_from[reviewer]['avatar'] = avatar
-
-                    # Track first review time
-                    if submitted and (first_review_time is None or submitted < first_review_time):
-                        first_review_time = submitted
-
-                reviews_received_count += len(seen_reviewers)
-
-                # Calculate turnaround
-                if pr_created and first_review_time:
-                    try:
-                        created_dt = datetime.fromisoformat(pr_created.replace('Z', '+00:00'))
-                        review_dt = datetime.fromisoformat(first_review_time.replace('Z', '+00:00'))
-                        turnaround_hours = (review_dt - created_dt).total_seconds() / 3600
-                        if turnaround_hours > 0:
-                            total_turnaround += turnaround_hours
-                            turnaround_count += 1
-                    except Exception:
-                        pass
-
-        # Aggregate reviews given (PRs the user reviewed)
-        for prs in given_by_repo.values():
-            for pr in prs:
-                if not pr:
-                    continue
-                author_data = pr.get('author')
-                if not author_data:
-                    continue
-                pr_author = author_data['login']
-                pr_avatar = author_data.get('avatarUrl', '')
-
-                if pr_author == username:
-                    continue  # Skip own PRs
-
-                reviews = pr.get('reviews', {}).get('nodes', [])
-                user_reviewed = False
-
-                for review in reviews:
-                    if not review or not review.get('author'):
-                        continue
-                    reviewer = review['author']['login']
-                    if reviewer == username:
-                        user_reviewed = True
-                        break
-
-                if user_reviewed:
-                    reviews_given_count += 1
-                    reviews_given_to[pr_author]['count'] += 1
-                    if pr_avatar:
-                        reviews_given_to[pr_author]['avatar'] = pr_avatar
-
-        # Build top reviewers (authors of PRs that user reviewed)
-        top_reviewers = [
-            {'username': author, 'count': data['count'], 'avatar_url': data['avatar']}
-            for author, data in sorted(reviews_given_to.items(), key=lambda x: -x[1]['count'])[:10]
-        ]
-
-        # Build top reviewed by
-        top_reviewed_by = [
-            {'username': reviewer, 'count': data['count'], 'avatar_url': data['avatar']}
-            for reviewer, data in sorted(reviews_received_from.items(), key=lambda x: -x[1]['count'])[:10]
-        ]
-
-        avg_turnaround = total_turnaround / turnaround_count if turnaround_count > 0 else 0.0
+        for pr, _, _ in results['given']:
+            author = pr.get('author')
+            if not author or author['login'].casefold() == user:
+                continue
+            for reviewer, submitted in submitted_reviews(pr):
+                if reviewer['login'].casefold() == user and (not cutoff or submitted >= cutoff):
+                    record(given, author)
+                    break
 
         return {
-            'reviews_given': reviews_given_count,
-            'reviews_received': reviews_received_count,
-            'avg_turnaround_hours': avg_turnaround,
-            'top_reviewers': top_reviewers,
-            'top_reviewed_by': top_reviewed_by,
+            'reviews_given': sum(entry['count'] for entry in given.values()),
+            'reviews_received': sum(entry['count'] for entry in received.values()),
+            'turnaround_count': len(turnarounds),
+            'avg_turnaround_hours': sum(turnarounds) / len(turnarounds) if turnarounds else 0.0,
+            'top_reviewers': top(given),
+            'top_reviewed_by': top(received),
         }

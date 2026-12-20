@@ -2,7 +2,7 @@
 
 A plugin is a Python object with metadata, `initialize`, and `shutdown`, loaded
 inside its own worker subprocess from a local source manifest or an installed
-wheel entry point. Set `PluginMetadata.api_version` to `3.2`. For source plugins,
+wheel entry point. Set `PluginMetadata.api_version` to `3.3`. For source plugins,
 set the manifest `api_version` to the same value.
 
 ## Minimal plugin
@@ -93,7 +93,7 @@ my-plugin/
   "id": "example",
   "name": "Example",
   "version": "1.0.0",
-  "api_version": "3.2",
+  "api_version": "3.3",
   "permissions": ["github.token"],
   "description": "Small example plugin.",
   "entrypoint": "my_prdash_plugin.plugin:plugin",
@@ -304,6 +304,18 @@ other response is returned as is. The fragment is swapped in by HTMX, so its
 scripts run on every load and must not depend on `DOMContentLoaded`. The Tabs
 plugin keeps an open panel live while another tab is shown.
 
+## Statistics
+
+`fetch_prs_for_stats(user_id, repos, days)` returns compact records for open PRs
+and PRs created or merged in the selected UTC calendar days, including today.
+Use `is_open` to distinguish open PRs from unmerged closed PRs. Only open PRs
+include the title, URL and CI state. Pass `-1` for all time.
+
+`fetch_reviews_for_stats(user_id, repos, username, days)` counts each reviewer
+once per PR with a submitted review in the same window. Turnaround covers PRs
+whose first external review falls in the window. Both callbacks report failed
+searches to the plugin so it can display an error and retry.
+
 ## Permissions
 
 Declare elevated access in metadata and, for source plugins, the manifest. The
@@ -318,7 +330,7 @@ permissions=(PERMISSION_GITHUB_TOKEN,)
 | Permission | Allows |
 | --- | --- |
 | `github.token` | `resolve_github_token` |
-| `github.read` | `get_username`, `fetch_open_prs`, `fetch_merged_prs`, `fetch_reviews_for_stats` |
+| `github.read` | `get_username`, `fetch_open_prs`, `fetch_merged_prs`, `fetch_prs_for_stats`, `fetch_reviews_for_stats` |
 | `repos.read` | `list_tracked_repositories` |
 | `plugins.call` | `call_service`, only for plugins listed in `dependencies` |
 | `network` | Disclosure for own network requests, not enforced |

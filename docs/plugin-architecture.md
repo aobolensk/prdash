@@ -14,7 +14,7 @@ over a JSON protocol on standard input and output.
 - `PluginUserSecret` stores plugin-owned, per-user secret strings encrypted at rest.
 - `plugins/` contains the reference implementations. It is not core code.
 
-The current API version is `3.2`. A plugin API with the same major version is
+The current API version is `3.3`. A plugin API with the same major version is
 compatible. A future incompatible contract will use a new major version.
 
 ## Lifecycle

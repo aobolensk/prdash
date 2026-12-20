@@ -76,13 +76,14 @@ _USER_SCOPED_CALLBACKS = frozenset({
     'get_user_secret', 'set_user_secret', 'delete_user_secret',
     'resolve_github_token', 'list_tracked_repositories',
     'call_service', 'get_username', 'fetch_open_prs',
-    'fetch_merged_prs', 'fetch_reviews_for_stats',
+    'fetch_merged_prs', 'fetch_prs_for_stats', 'fetch_reviews_for_stats',
 })
 _CALLBACK_PERMISSIONS = {
     'resolve_github_token': PERMISSION_GITHUB_TOKEN,
     'get_username': PERMISSION_GITHUB_READ,
     'fetch_open_prs': PERMISSION_GITHUB_READ,
     'fetch_merged_prs': PERMISSION_GITHUB_READ,
+    'fetch_prs_for_stats': PERMISSION_GITHUB_READ,
     'fetch_reviews_for_stats': PERMISSION_GITHUB_READ,
     'list_tracked_repositories': PERMISSION_REPOS_READ,
     'call_service': PERMISSION_PLUGINS_CALL,
@@ -566,6 +567,10 @@ class PluginManager:
             repos = [tuple(repo) for repo in params['repos']]
             prs = GitHubClient(user).get_all_merged_prs(repos, params.get('author'))
             return {'prs': [asdict(pr) for pr in prs]}
+        if op == 'fetch_prs_for_stats':
+            from .github_client import GitHubClient
+            repos = [tuple(repo) for repo in params['repos']]
+            return {'prs': GitHubClient(user).get_prs_for_stats(repos, params.get('days', 30))}
         if op == 'fetch_reviews_for_stats':
             from .github_client import GitHubClient
             repos = [tuple(repo) for repo in params['repos']]

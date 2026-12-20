@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
-PLUGIN_API_VERSION = '3.2'
+PLUGIN_API_VERSION = '3.3'
 GITHUB_API_VERSION = '2022-11-28'
 
 PERMISSION_GITHUB_TOKEN = 'github.token'
@@ -261,6 +261,11 @@ class PluginRegistrar(Protocol):
 
     def fetch_merged_prs(
         self, user_id: int, repos: Sequence[tuple[str, str]], author: str | None = None
+    ) -> tuple[Mapping[str, Any], ...]:
+        ...
+
+    def fetch_prs_for_stats(
+        self, user_id: int, repos: Sequence[tuple[str, str]], days: int = 30
     ) -> tuple[Mapping[str, Any], ...]:
         ...
 

@@ -170,6 +170,12 @@ class _WorkerRegistrar:
         })
         return tuple(result['prs'])
 
+    def fetch_prs_for_stats(self, user_id, repos, days=30):
+        result = self._user_callback('fetch_prs_for_stats', {
+            'user_id': user_id, 'repos': [list(repo) for repo in repos], 'days': days,
+        })
+        return tuple(result['prs'])
+
     def fetch_reviews_for_stats(self, user_id, repos, username, days=30):
         return self._user_callback('fetch_reviews_for_stats', {
             'user_id': user_id,

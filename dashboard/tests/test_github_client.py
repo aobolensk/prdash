@@ -1,5 +1,6 @@
 import time
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
+from threading import Barrier
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -17,7 +18,7 @@ from dashboard.github_client import (
     _is_hidden_check,
     _is_unresolved_dependency,
 )
-from dashboard.github_transport import GRAPHQL_RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, summarize_response
+from dashboard.github_transport import GRAPHQL_RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, GitHubError, summarize_response
 from dashboard.models import PersonalAccessToken
 
 
@@ -819,6 +820,7 @@ class GitHubClientReviewPaginationTests(TestCase):
             else:
                 nodes = [{
                     'number': 1,
+                    'repository': {'nameWithOwner': 'owner/repo'},
                     'createdAt': '2024-01-01T00:00:00Z',
                     'reviews': {
                         'nodes': [self._review(
@@ -831,6 +833,7 @@ class GitHubClientReviewPaginationTests(TestCase):
                 'data': {
                     'search': {
                         'nodes': nodes,
+                        'issueCount': len(nodes),
                         'pageInfo': {'hasNextPage': False, 'endCursor': None},
                     }
                 }
@@ -838,7 +841,7 @@ class GitHubClientReviewPaginationTests(TestCase):
 
         mock_post_graphql.side_effect = response_for_query
 
-        stats = client.get_reviews_for_stats([('owner', 'repo')], 'testuser')
+        stats = client.get_reviews_for_stats([('owner', 'repo')], 'testuser', days=-1)
 
         self.assertEqual(stats['reviews_received'], 2)
         self.assertEqual(
@@ -850,6 +853,173 @@ class GitHubClientReviewPaginationTests(TestCase):
             if 'pullRequest(number: 1)' in call.args[0]
         )
         self.assertIn('after: "stats_cursor"', pagination_call.args[0])
+
+
+class GitHubClientStatsTests(TestCase):
+    def setUp(self):
+        self.github = GitHubClient(user=None)
+        self.github._get_token = MagicMock(return_value='token')
+        self.github.get_username = MagicMock(return_value='dev')
+        self.repos = [('org', 'lib'), ('org', 'app')]
+        self.cutoff = (timezone.now() - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    @staticmethod
+    def _page(nodes, total=None, cursor=None):
+        return {'data': {'search': {
+            'nodes': nodes,
+            'issueCount': len(nodes) if total is None else total,
+            'pageInfo': {'hasNextPage': bool(cursor), 'endCursor': cursor},
+        }}}
+
+    def _pr(self, number, days=0, **extra):
+        return {
+            'number': number, 'repository': {'nameWithOwner': 'ORG/lib'},
+            'createdAt': (self.cutoff + timedelta(days=days)).isoformat(),
+            'updatedAt': self.cutoff.isoformat(), 'title': 'PR', 'url': 'https://github.com/org/lib/pull/1',
+            'state': 'CLOSED', 'mergedAt': None, 'additions': 5, 'deletions': 2, **extra,
+        }
+
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_stats_searches_run_concurrently_across_repos_without_card_fetches(self, post):
+        both = Barrier(2, timeout=3)
+
+        def search(query, **kwargs):
+            both.wait()
+            self.assertIn('repo:org/lib repo:org/app', query)
+            self.assertNotIn('reviewThreads', query)
+            self.assertNotIn('reviews(', query)
+            self.assertNotIn('body', query)
+            if 'is:open' in query:
+                self.assertIn('statusCheckRollup', query)
+                commits = {'nodes': [{'commit': {'statusCheckRollup': {'state': 'FAILURE'}}}]}
+                return self._page([self._pr(1, -60, state='OPEN', title='Old', url='url', commits=commits)])
+            self.assertIn(f'is:closed closed:>={self.cutoff.date()}', query)
+            self.assertNotIn('commits', query)
+            return self._page([
+                self._pr(2, -60, state='MERGED', mergedAt=self.cutoff.isoformat()),
+                self._pr(3), self._pr(4, -10),
+            ])
+
+        post.side_effect = search
+        prs = self.github.get_prs_for_stats(self.repos, 7)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(len(prs), 3)
+        open_pr, = [pr for pr in prs if pr['is_open']]
+        self.assertEqual(open_pr['ci_status'], 'failure')
+        self.assertEqual(open_pr['repo_owner'], 'org')
+        self.assertEqual([pr['merged_at'] for pr in prs if not pr['is_open']], [self.cutoff, None])
+
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_stats_reconcile_prs_that_change_state_during_search(self, post):
+        commits = {'nodes': [{'commit': {'statusCheckRollup': {'state': 'FAILURE'}}}]}
+        later = (self.cutoff + timedelta(seconds=1)).isoformat()
+
+        def search(query, **kwargs):
+            if 'is:open' in query:
+                return self._page([self._pr(1, state='OPEN', commits=commits), self._pr(3, state='OPEN')])
+            return self._page([
+                self._pr(1, state='OPEN'), self._pr(2, state='OPEN'), self._pr(3, updatedAt=later),
+            ])
+
+        post.side_effect = search
+        prs = self.github.get_prs_for_stats(self.repos, 7)
+        self.assertEqual(len(prs), 3)
+        self.assertEqual([pr['ci_status'] for pr in prs if pr['is_open']], ['failure', 'unknown'])
+
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_stats_do_not_stop_at_merged_list_limit(self, post):
+        def search(query, **kwargs):
+            if 'is:open' in query:
+                return self._page([])
+            start = 200 if 'after: "200"' in query else 100 if 'after: "100"' in query else 0
+            prs = [self._pr(i, state='MERGED', mergedAt=self.cutoff.isoformat())
+                   for i in range(start, min(start + 100, 201))]
+            return self._page(prs, 201, str(start + 100) if start < 200 else None)
+
+        post.side_effect = search
+        self.assertEqual(len(self.github.get_prs_for_stats(self.repos)), 201)
+
+    @patch('dashboard.github_client.MAX_SEARCH_RESULTS', 2)
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_stats_continue_past_search_limit_without_counting_ties_twice(self, post):
+        newest = self._pr(1, 2)
+        middle = self._pr(2, 1)
+        oldest = self._pr(3)
+        pages = iter([
+            self._page([newest], 3, 'next'),
+            self._page([middle], 3),
+            self._page([middle, oldest]),
+        ])
+
+        def search(query, **kwargs):
+            return self._page([]) if 'is:open' in query else next(pages)
+
+        post.side_effect = search
+        prs = self.github.get_prs_for_stats(self.repos, -1)
+        self.assertEqual(len(prs), 3)
+        queries = [call.args[0] for call in post.call_args_list if 'is:closed' in call.args[0]]
+        self.assertIn('after: "next"', queries[1])
+        self.assertIn(f"created:<={middle['createdAt']}", queries[2])
+
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_stats_count_submitted_reviews_in_window_once_per_reviewer_and_pr(self, post):
+        def reviewed(number, author, *reviews):
+            return self._pr(number, -2, author={'login': author}, reviews={
+                'pageInfo': {'hasNextPage': False},
+                'nodes': [{'author': {'login': login}, 'submittedAt': when} for login, when in reviews],
+            })
+
+        today = self.cutoff.isoformat()
+        old = (self.cutoff - timedelta(seconds=1)).isoformat()
+
+        def search(query, **kwargs):
+            self.assertIn(f'updated:>={self.cutoff.date()}', query)
+            self.assertIn('repo:org/lib repo:org/app', query)
+            self.assertIn('submittedAt', query)
+            if 'reviewed-by:dev' in query:
+                return self._page([
+                    reviewed(1, 'Sam', ('Dev', old), ('dev', today), ('Dev', today)),
+                    reviewed(2, 'Lee', ('dev', old), ('dev', None), ('Sam', today)),
+                    reviewed(3, 'DEV', ('dev', today)),
+                ])
+            pending = reviewed(6, 'dev', ('Pat', today))
+            pending['reviews']['nodes'][0]['state'] = 'PENDING'
+            return self._page([
+                reviewed(4, 'dev', ('Sam', old), ('Lee', today), ('Lee', today), ('dev', today)),
+                reviewed(5, 'dev', ('lee', today), ('Sam', None)),
+                pending,
+            ])
+
+        post.side_effect = search
+        stats = self.github.get_reviews_for_stats(self.repos, 'dev', 7)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(stats['reviews_given'], 1)
+        self.assertEqual(stats['reviews_received'], 2)
+        self.assertEqual(stats['top_reviewers'][0]['username'], 'Sam')
+        self.assertEqual(stats['top_reviewed_by'][0]['count'], 2)
+        self.assertEqual(stats['turnaround_count'], 1)
+        self.assertEqual(stats['avg_turnaround_hours'], 48)
+
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_incomplete_search_is_not_a_zero_count(self, post):
+        for result in (None, self._page([], 10), {'data': {}, 'errors': [{'message': 'failed'}]}):
+            with self.subTest(result=result), self.assertRaises(GitHubError):
+                post.return_value = result
+                self.github.get_reviews_for_stats(self.repos, 'dev')
+
+    @patch.object(GitHubClient, '_post_graphql')
+    def test_stats_reject_review_continuation_without_cursor(self, post):
+        pr = self._pr(1, reviews={'nodes': [], 'pageInfo': {'hasNextPage': True, 'endCursor': 'next'}})
+
+        def search(query, **kwargs):
+            if 'pullRequest(number: 1)' in query:
+                reviews = {'nodes': [], 'pageInfo': {'hasNextPage': True, 'endCursor': None}}
+                return {'data': {'p0': {'pullRequest': {'reviews': reviews}}}}
+            return self._page([] if 'reviewed-by:dev' in query else [pr])
+
+        post.side_effect = search
+        with self.assertRaisesMessage(GitHubError, 'incomplete review page'):
+            self.github.get_reviews_for_stats(self.repos, 'dev')
 
 
 class GitHubClientReviewStateFilterTests(TestCase):
