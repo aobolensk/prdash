@@ -179,6 +179,15 @@ body:has(.dashboard-layout) {
     text-decoration: none;
 }
 
+.header-actions > .user-info {
+    margin-left: 8px;
+    align-self: center;
+}
+
+.header-actions > .daily-brief {
+    align-self: center;
+}
+
 .user-info:hover {
     opacity: 1;
     text-decoration: underline;
