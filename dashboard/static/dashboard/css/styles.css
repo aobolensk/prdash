@@ -1159,6 +1159,10 @@ body:has(.dashboard-layout) {
     overflow-wrap: anywhere;
 }
 
+.pr-card:not(.pr-skeleton-card) {
+    padding-block: 8px;
+}
+
 .pr-list > article:not([hidden]) ~ article {
     border-top: 1px solid var(--color-border);
 }
@@ -1201,7 +1205,7 @@ body:has(.dashboard-layout) {
 
 .pr-unread-toggle {
     position: absolute;
-    inset: 12px auto 12px 0;
+    inset: 8px auto 8px 0;
     width: 10px;
     padding: 0;
     border: 0;
@@ -1234,9 +1238,9 @@ body:has(.dashboard-layout) {
     position: relative;
     display: grid;
     place-items: center;
+    align-self: center;
     flex: 0 0 20px;
     height: 20px;
-    margin-top: 1px;
     border-radius: 50%;
     background: var(--color-text-muted);
     color: var(--color-bg);
@@ -1300,6 +1304,11 @@ body:has(.dashboard-layout) {
     justify-content: space-between;
     gap: 8px 16px;
     margin-bottom: 5px;
+}
+
+.pr-card .pr-title-row {
+    align-items: center;
+    margin-bottom: 2px;
 }
 
 .pr-title-section {
@@ -1664,6 +1673,10 @@ a.pr-stack-layer:hover {
     align-items: center;
     justify-content: center;
     padding: 6px 10px;
+}
+
+.pr-stats .btn-icon-square {
+    padding: 4px 8px;
 }
 
 #pr-search-toggle.active {
@@ -2691,6 +2704,11 @@ mark.pr-hl-typo {
 
     #pr-search-toggle {
         padding: 0 7px;
+    }
+
+    .pr-ci-status {
+        align-self: flex-start;
+        margin-top: 1px;
     }
 
     .pr-title-row {
