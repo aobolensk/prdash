@@ -1406,10 +1406,8 @@ class GitHubClient:
             if not commits:
                 return CIStatus(state='unknown')
 
-            rollup = commits[0].get('commit', {}).get('statusCheckRollup')
-            if not rollup:
-                return CIStatus(state='unknown')
-
+            commit = commits[0].get('commit') or {}
+            rollup = commit.get('statusCheckRollup') or {}
             contexts_data = rollup.get('contexts', {})
             raw_nodes = contexts_data.get('nodes', [])
             # Unreadable checks come back as null and count as truncated below.
@@ -1420,7 +1418,7 @@ class GitHubClient:
             truncated = contexts_data.get('totalCount', 0) > len(raw_nodes)
             contexts = self._drop_superseded_check_runs(raw_nodes)
             total_count = len(contexts)
-            check_suites = commits[0].get('commit', {}).get('checkSuites', {}).get('nodes', [])
+            check_suites = commit.get('checkSuites', {}).get('nodes', [])
             checks_hidden = checks_hidden or None in check_suites
             check_suites = [suite for suite in check_suites if suite is not None]
             pending_approval = any(
@@ -1449,7 +1447,7 @@ class GitHubClient:
 
             if total_count == 0:
                 return CIStatus(
-                    state=rollup_state or 'unknown',
+                    state=rollup_state or ('pending' if pending_approval else 'unknown'),
                     pending_approval=pending_approval,
                     checks_hidden=checks_hidden,
                 )

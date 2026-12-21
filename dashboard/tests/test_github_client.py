@@ -487,7 +487,7 @@ class GitHubClientCIStatusParsingTests(TestCase):
                 'nodes': [
                     {
                         'commit': {
-                            'statusCheckRollup': {
+                            'statusCheckRollup': None if rollup_state is None else {
                                 'state': rollup_state,
                                 'contexts': contexts,
                             },
@@ -538,6 +538,15 @@ class GitHubClientCIStatusParsingTests(TestCase):
 
         self.assertEqual(ci_status.state, 'success')
         self.assertTrue(ci_status.pending_approval)
+
+    def test_parse_ci_status_pending_approval_without_rollup(self):
+        check_suites = {'nodes': [{'status': 'COMPLETED', 'conclusion': 'ACTION_REQUIRED'}]}
+
+        ci_status = self._client()._parse_ci_status_from_graphql(
+            self._pr_data(None, None, check_suites)
+        )
+
+        self.assertEqual(ci_status, CIStatus(state='pending', pending_approval=True))
 
     def test_parse_ci_status_all_skipped(self):
         """Verify all skipped = success."""
