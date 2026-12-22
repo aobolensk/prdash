@@ -54,33 +54,44 @@ class StatsPlugin:
     def panel(self, request, config):
         return PluginTemplateResponse(
             template=TemplateResource(PACKAGE, 'templates/page.html'),
-            context={'period': _period(request), 'periods': PERIODS, 'ttl': StatsService.CACHE_TTL},
+            context={'period': _period(request), 'periods': PERIODS},
         )
 
     def _stats(self, request, section):
-        repos = self.registrar.list_tracked_repositories(request.user_id, enabled_only=True)
         period = _period(request)
         days = -1 if period == 'all' else int(period)
-        context = {'days': days, 'repos': repos}
-        if repos:
+        try:
+            repos = self.registrar.list_tracked_repositories(request.user_id, enabled_only=True)
+            if not repos:
+                return {}
             service = StatsService(self.registrar, request.user_id)
-            try:
-                context.update(service.get_stats(
-                    [(repo['owner'], repo['name']) for repo in repos], days, section,
-                    refresh=request.query_params.get('refresh') == '1',
-                ))
-            except Exception as error:
-                context['error'] = str(error) or error.__class__.__name__
-        return PluginTemplateResponse(
-            template=TemplateResource(PACKAGE, f'templates/{section}.html'),
-            context=context,
-        )
+            return service.get_stats(
+                [(repo['owner'], repo['name']) for repo in repos], days, section,
+                refresh=request.query_params.get('refresh') == '1',
+            )
+        except Exception as error:
+            return {'error': str(error) or error.__class__.__name__}
 
     def content(self, request, config):
-        return self._stats(request, 'content')
+        return PluginTemplateResponse(
+            template=TemplateResource(PACKAGE, 'templates/content.html'),
+            context={
+                **self._stats(request, 'content'),
+                'charts': (('PR activity', ('opened', 'merged')), ('Lines changed', ('added', 'removed'))),
+            },
+        )
 
     def reviews(self, request, config):
-        return self._stats(request, 'reviews')
+        context = self._stats(request, 'reviews')
+        reviews = context.get('review_stats', {})
+        leaders = (
+            ('Reviewers of your PRs', reviews.get('top_reviewed_by')),
+            ('Authors you reviewed', reviews.get('top_reviewers')),
+        )
+        return PluginTemplateResponse(
+            template=TemplateResource(PACKAGE, 'templates/reviews.html'),
+            context={**context, 'leaders': [(title, people) for title, people in leaders if people]},
+        )
 
 
 plugin = StatsPlugin()

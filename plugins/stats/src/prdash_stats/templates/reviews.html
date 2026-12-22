@@ -1,86 +1,55 @@
 {% load dashboard_tags %}
 {% if error %}
 <p class="stats-error" role="alert">Review activity unavailable: {{ error }}</p>
-{% elif repos %}
-<div class="stats-row stats-row-2col">
-    <!-- Review Activity -->
-    <div class="stats-section">
-        <h2 class="stats-section-title">Review Activity</h2>
-
-        <div class="review-summary">
-            <div class="review-stat">
-                <div class="review-stat-value">{{ review_stats.reviews_given }}</div>
-                <div class="review-stat-label">Reviews Given</div>
+{% elif review_stats %}
+<div class="stats-pair" data-expires="{{ expires_at }}">
+    <section class="stats-section">
+        <h2>Review activity</h2>
+        <dl class="stats-metrics">
+            <div>
+                <dt>Reviews given</dt>
+                <dd>{{ review_stats.reviews_given }}</dd>
             </div>
-            <div class="review-stat">
-                <div class="review-stat-value">{{ review_stats.reviews_received }}</div>
-                <div class="review-stat-label">Reviews Received</div>
+            <div>
+                <dt>Reviews received</dt>
+                <dd>{{ review_stats.reviews_received }}</dd>
             </div>
-            <div class="review-stat has-tooltip">
-                <div class="review-stat-value">
-                    {% if review_stats.turnaround_count %}{{ review_stats.avg_turnaround_hours|hours_display }}{% else %}-{% endif %}
-                </div>
-                <div class="review-stat-label">Avg Turnaround <span class="stat-help">?</span></div>
-                <div class="stat-tooltip">Time from creation to first review for PRs first reviewed in this period</div>
+            <div>
+                <dt>Avg. wait for review</dt>
+                <dd>
+                    {% if review_stats.turnaround_count %}
+                    {{ review_stats.avg_turnaround_hours|hours_display }}
+                    {% else %}-{% endif %}
+                </dd>
             </div>
+        </dl>
+        <p>Each reviewer counts once per PR. Wait time runs from opening a PR to its first external
+            review in this period.</p>
+    </section>
+    <section class="stats-section">
+        <h2>Collaboration</h2>
+        {% if leaders %}
+        <div class="stats-leaders">
+            {% for title, people in leaders %}
+            <div>
+                <h3>{{ title }}</h3>
+                <ol>
+                    {% for person in people %}
+                    <li>
+                        {% if person.avatar_url %}
+                        <img src="{{ person.avatar_url }}" width="20" height="20" loading="lazy" alt="">
+                        {% endif %}
+                        {{ person.username }}
+                        <strong>{{ person.count }} PR{{ person.count|pluralize }}</strong>
+                    </li>
+                    {% endfor %}
+                </ol>
+            </div>
+            {% endfor %}
         </div>
-
-        <p class="stats-note">Each reviewer counts once per PR in this period.</p>
-    </div>
-
-    <!-- Collaboration -->
-    <div class="stats-section">
-        <h2 class="stats-section-title">Collaboration</h2>
-
-        <div class="collab-sections">
-            {% if review_stats.top_reviewed_by %}
-            <div class="leaderboard">
-                <h3 class="leaderboard-title">Top Reviewers of Your PRs</h3>
-                <table class="leaderboard-table">
-                    <tbody>
-                        {% for person in review_stats.top_reviewed_by %}
-                        <tr>
-                            <td class="leaderboard-rank">{{ forloop.counter }}</td>
-                            <td class="leaderboard-user">
-                                {% if person.avatar_url %}
-                                <img src="{{ person.avatar_url }}" alt="" class="leaderboard-avatar">
-                                {% endif %}
-                                <span>{{ person.username }}</span>
-                            </td>
-                            <td class="leaderboard-count">{{ person.count }} PR{{ person.count|pluralize }}</td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
-            </div>
-            {% endif %}
-
-            {% if review_stats.top_reviewers %}
-            <div class="leaderboard">
-                <h3 class="leaderboard-title">Whose PRs You Review Most</h3>
-                <table class="leaderboard-table">
-                    <tbody>
-                        {% for person in review_stats.top_reviewers %}
-                        <tr>
-                            <td class="leaderboard-rank">{{ forloop.counter }}</td>
-                            <td class="leaderboard-user">
-                                {% if person.avatar_url %}
-                                <img src="{{ person.avatar_url }}" alt="" class="leaderboard-avatar">
-                                {% endif %}
-                                <span>{{ person.username }}</span>
-                            </td>
-                            <td class="leaderboard-count">{{ person.count }} PR{{ person.count|pluralize }}</td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
-            </div>
-            {% endif %}
-
-            {% if not review_stats.top_reviewed_by and not review_stats.top_reviewers %}
-            <p class="stats-empty">No collaboration data available</p>
-            {% endif %}
-        </div>
-    </div>
+        {% else %}
+        <p>No collaboration data available.</p>
+        {% endif %}
+    </section>
 </div>
 {% endif %}

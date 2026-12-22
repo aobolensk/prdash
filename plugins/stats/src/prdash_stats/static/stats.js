@@ -1,294 +1,163 @@
-let chartLibrary
 let repoVersion = 0
 
 document.addEventListener('repoToggled', () => { repoVersion++ }, true)
 
-function loadCharts() {
-    if (window.Chart) return Promise.resolve()
-    if (!chartLibrary) {
-        chartLibrary = new Promise((resolve, reject) => {
-            const script = document.createElement('script')
-            script.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js'
-            script.onload = resolve
-            script.onerror = reject
-            document.head.appendChild(script)
-        })
-    }
-    return chartLibrary
+function isFresh(section) {
+    const expires = section.querySelector('[data-expires]')?.dataset.expires
+    return Number(expires) * 1000 > Date.now()
 }
 
 class StatsPanel extends HTMLElement {
     connectedCallback() {
-        if (this.repoVersion !== repoVersion || Date.now() >= this.expiresAt) {
-            this.load(false)
-        } else {
-            this.drawCharts()
-        }
+        this.querySelector('#pr-refresh-btn').onclick = () => this.load(true)
+        this.load(false)
     }
 
     disconnectedCallback() {
-        this.destroyCharts()
-        // Tabs moves a hidden panel into a document fragment.
-        if (!this.parentNode) this.controller?.abort()
-    }
-
-    destroyCharts() {
-        if (this.cleanup) this.cleanup()
-        this.cleanup = null
-    }
-
-    async drawCharts() {
-        if (!this.isConnected || !this.querySelector('canvas')) return
-        try {
-            await loadCharts()
-        } catch {
-            chartLibrary = null
-            this.querySelectorAll('.chart-container').forEach(container => {
-                container.textContent = 'Could not load charts. Try refreshing.'
-            })
-            return
+        // Tabs keeps hidden panels in a document fragment, including pending requests.
+        if (!this.parentNode) {
+            this.controller?.abort()
+            this.controller = null
         }
-        if (!this.isConnected || this.cleanup || !this.querySelector('canvas')) return
-        this.cleanup = initializeCharts(this)
     }
 
     async load(refresh) {
-        this.repoVersion = repoVersion
-        this.expiresAt = Date.now() + Number(this.dataset.ttl) * 1000
+        const reload = refresh || this.repoVersion !== repoVersion
+        if (!reload && this.controller) return
         this.controller?.abort()
-        this.controller = new AbortController()
-        const { signal } = this.controller
+        const controller = new AbortController()
+        this.controller = controller
+        const { signal } = controller
+        this.repoVersion = repoVersion
         const content = this.querySelector('#stats-content')
         const reviews = this.querySelector('#stats-reviews')
-        this.destroyCharts()
-        reviews.replaceChildren()
-        const loadSection = async (target, url, label) => {
-            target.innerHTML = `<div class="pr-loading" role="status"><div class="loading-spinner"></div>Loading ${label}...</div>`
-            try {
-                const response = await fetch(url + (refresh ? '&refresh=1' : ''), { signal })
-                if (!response.ok || response.redirected) throw new Error()
-                const html = await response.text()
-                if (!signal.aborted) target.innerHTML = html
-            } catch {
-                if (!signal.aborted) {
-                    target.innerHTML = `<p class="stats-error" role="alert">Could not load ${label}. Try refreshing.</p>`
+        try {
+            if (reload) reviews.replaceChildren()
+            if (reload || !isFresh(content)) {
+                await this.loadSection(content, this.dataset.content, 'PR statistics', refresh, signal)
+                if (signal.aborted) return
+                if (content.querySelector('[data-no-repos]')) {
+                    reviews.replaceChildren()
+                    return
+                }
+                const periods = content.querySelector('#stats-periods')
+                if (periods) {
+                    const data = JSON.parse(periods.textContent)
+                    content.querySelectorAll('figure').forEach(figure => drawChart(figure, data))
                 }
             }
+            if (reload || !isFresh(reviews)) {
+                await this.loadSection(reviews, this.dataset.reviews, 'review activity', refresh, signal)
+            }
+        } finally {
+            if (this.controller === controller) this.controller = null
         }
-        await loadSection(content, this.dataset.content, 'PR statistics')
-        if (signal.aborted || !this.parentNode || content.querySelector('.empty-state')) return
-        this.drawCharts()
-        await loadSection(reviews, this.dataset.reviews, 'review activity')
+    }
+
+    async loadSection(target, url, label, refresh, signal) {
+        target.innerHTML = `<div class="pr-loading" role="status">
+            <div class="loading-spinner"></div>Loading ${label}...
+        </div>`
+        let html
+        try {
+            const response = await fetch(url + (refresh ? '&refresh=1' : ''), { signal })
+            if (!response.ok || response.redirected) throw new Error()
+            html = await response.text()
+        } catch {
+            html = `<p class="stats-error" role="alert">Could not load ${label}. Try refreshing.</p>`
+        }
+        if (!signal.aborted) target.innerHTML = html
     }
 }
 
 customElements.define('prdash-stats', StatsPanel)
 
-function initializeCharts(panel) {
-    // Get theme-aware colors
-    function getChartColors() {
-        const style = getComputedStyle(document.documentElement);
-        return {
-            primary: style.getPropertyValue('--color-primary').trim() || '#0969da',
-            success: style.getPropertyValue('--color-success').trim() || '#1a7f37',
-            danger: style.getPropertyValue('--color-danger').trim() || '#cf222e',
-            text: style.getPropertyValue('--color-text').trim() || '#24292f',
-            textSecondary: style.getPropertyValue('--color-text-secondary').trim() || '#57606a',
-            border: style.getPropertyValue('--color-border').trim() || '#d0d7de',
-        };
+function position(index, count) {
+    return `${100 * (index + 0.5) / count}%`
+}
+
+function drawAxes(figure, periods, peak) {
+    const scale = figure.querySelector('.stats-scale')
+    const unit = 10 ** Math.max(0, Math.floor(Math.log10(peak / 4)))
+    const step = Math.max(1, Math.ceil(peak / (4 * unit)) * unit)
+    for (let i = 4; i >= 0; i--) {
+        const tick = document.createElement('span')
+        tick.textContent = (step * i).toLocaleString()
+        scale.append(tick)
     }
 
-    const colors = getChartColors();
-    const charts = [];
-
-    // Common chart options
-    const commonOptions = {
-        animation: false,
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-            legend: {
-                labels: {
-                    color: colors.text,
-                    font: { size: 12 }
-                }
-            }
-        },
-        scales: {
-            x: {
-                ticks: { color: colors.textSecondary },
-                grid: { color: colors.border, drawBorder: false }
-            },
-            y: {
-                ticks: { color: colors.textSecondary },
-                grid: { color: colors.border, drawBorder: false },
-                beginAtZero: true
-            }
-        }
-    };
-
-    const velocitySource = panel.querySelector('#velocityData');
-    const velocityData = velocitySource && JSON.parse(velocitySource.textContent);
-
-    // Velocity Chart (PRs over time)
-    const velocityCtx = panel.querySelector('#velocityChart');
-    if (velocityCtx) {
-        const velocityChart = new Chart(velocityCtx, {
-            type: 'line',
-            data: {
-                labels: velocityData.labels,
-                datasets: [
-                    {
-                        label: 'Opened',
-                        data: velocityData.opened,
-                        borderColor: colors.primary,
-                        backgroundColor: colors.primary + '20',
-                        tension: 0.3,
-                        fill: true
-                    },
-                    {
-                        label: 'Merged',
-                        data: velocityData.merged,
-                        borderColor: colors.success,
-                        backgroundColor: colors.success + '20',
-                        tension: 0.3,
-                        fill: true
-                    }
-                ]
-            },
-            options: {
-                ...commonOptions,
-                plugins: {
-                    ...commonOptions.plugins,
-                    title: {
-                        display: true,
-                        text: 'PR Activity Over Time',
-                        color: colors.text
-                    }
-                }
-            }
-        });
-        charts.push(velocityChart);
+    const dates = figure.querySelector('.stats-dates')
+    const count = periods.length
+    const ticks = Math.min(count, 5)
+    for (let i = 0; i < ticks; i++) {
+        const index = Math.round(i * (count - 1) / Math.max(ticks - 1, 1))
+        const tick = document.createElement('span')
+        tick.textContent = periods[index].label
+        tick.style.setProperty('--position', position(index, count))
+        if (tick.textContent.includes(',')) tick.className = 'stats-year'
+        dates.append(tick)
     }
+    return step * 4
+}
 
-    // Lines Changed Chart
-    const linesCtx = panel.querySelector('#linesChart');
-    if (linesCtx) {
-        const linesChart = new Chart(linesCtx, {
-            type: 'bar',
-            data: {
-                labels: velocityData.labels,
-                datasets: [
-                    {
-                        label: 'Lines Added',
-                        data: velocityData.linesAdded,
-                        backgroundColor: colors.success + '80',
-                        borderColor: colors.success,
-                        borderWidth: 1
-                    },
-                    {
-                        label: 'Lines Removed',
-                        data: velocityData.linesRemoved,
-                        backgroundColor: colors.danger + '80',
-                        borderColor: colors.danger,
-                        borderWidth: 1
-                    }
-                ]
-            },
-            options: {
-                ...commonOptions,
-                plugins: {
-                    ...commonOptions.plugins,
-                    title: {
-                        display: true,
-                        text: 'Lines Changed Over Time',
-                        color: colors.text
-                    }
-                },
-                scales: {
-                    ...commonOptions.scales,
-                    x: { ...commonOptions.scales.x, stacked: false },
-                    y: { ...commonOptions.scales.y, stacked: false }
-                }
-            }
-        });
-        charts.push(linesChart);
+function drawSeries(svg, { key, values, button }, max, index) {
+    const path = document.createElementNS(svg.namespaceURI, 'path')
+    path.dataset.series = key
+    if (key === 'added' || key === 'removed' || values.length === 1) {
+        const offset = index ? 0.53 : 0.17
+        path.setAttribute('d', values.map((value, i) => `M${i + offset},${max}v-${value}h0.3v${value}Z`).join(''))
+    } else {
+        const points = values.map((value, i) => `${i + 0.5},${max - value}`)
+        path.setAttribute('d', 'M' + points.join('L'))
+        path.classList.add('stats-line')
     }
-
-    // Repo Distribution Pie Chart
-    const repoCtx = panel.querySelector('#repoChart');
-    if (repoCtx) {
-        const repoData = JSON.parse(panel.querySelector('#repoData').textContent);
-        const repoChart = new Chart(repoCtx, {
-            type: 'doughnut',
-            data: {
-                labels: repoData.labels,
-                datasets: [{
-                    data: repoData.values,
-                    backgroundColor: [
-                        colors.primary,
-                        colors.success,
-                        colors.danger,
-                        colors.textSecondary,
-                        '#bf8700',
-                        '#0550ae',
-                        '#1a7f37',
-                        '#cf222e',
-                        '#8250df',
-                    ],
-                    borderWidth: 0
-                }]
-            },
-            options: {
-                animation: false,
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: {
-                    legend: {
-                        position: 'right',
-                        labels: {
-                            color: colors.text,
-                            font: { size: 11 },
-                            generateLabels(chart) {
-                                return Chart.overrides.doughnut.plugins.legend.labels.generateLabels(chart).map(item => {
-                                    if (item.text.length > 20) item.text = item.text.slice(0, 17) + '...'
-                                    return item
-                                })
-                            },
-                            boxWidth: 12,
-                            padding: 8
-                        }
-                    }
-                }
-            }
-        });
-        charts.push(repoChart);
-    }
-
-    const observer = new MutationObserver(() => {
-        panel.destroyCharts()
-        panel.drawCharts()
-    })
-    observer.observe(document.documentElement, { attributeFilter: ['data-theme'] })
-    return () => {
-        observer.disconnect()
-        charts.forEach(chart => chart.destroy())
+    svg.append(path)
+    button.onclick = () => {
+        const hidden = path.classList.toggle('stats-hidden')
+        button.setAttribute('aria-pressed', String(!hidden))
     }
 }
 
-document.addEventListener('click', function(event) {
-    const panel = event.target.closest('prdash-stats')
-    if (!panel) return
-    if (event.target.closest('#pr-refresh-btn')) {
-        panel.load(true)
-        return
+function drawChart(figure, periods) {
+    const plot = figure.querySelector('.stats-plot')
+    const svg = plot.querySelector('svg')
+    const slider = plot.querySelector('input')
+    const date = figure.querySelector('.stats-date')
+    const series = Array.from(figure.querySelectorAll('button'), button => {
+        const key = button.dataset.series
+        const values = periods.map(period => period[key])
+        const total = values.reduce((sum, value) => sum + value, 0)
+        return { key, values, total, button, output: button.querySelector('strong') }
+    })
+
+    const count = periods.length
+    const peak = Math.max(...series.flatMap(line => line.values))
+    const max = drawAxes(figure, periods, peak)
+    svg.setAttribute('viewBox', `0 0 ${count} ${max}`)
+    series.forEach((line, index) => drawSeries(svg, line, max, index))
+
+    function show(index) {
+        const period = periods[index]
+        date.textContent = period ? period.label : 'Total'
+        for (const { key, output, total } of series) {
+            output.textContent = (period ? period[key] : total).toLocaleString()
+        }
+        plot.classList.toggle('inspecting', Boolean(period))
+        if (period) {
+            slider.value = index
+            const values = series.map(({ key }) => `${period[key]} ${key}`)
+            slider.setAttribute('aria-valuetext', [period.label, ...values].join(', '))
+            plot.style.setProperty('--cursor', position(index, count))
+        }
     }
-    const button = event.target.closest('.health-stat[data-toggle]')
-    if (!button) return
-    const target = panel.querySelector('#' + button.dataset.toggle)
-    const opening = target.style.display === 'none'
-    target.style.display = opening ? 'block' : 'none'
-    button.querySelector('.health-stat-icon').textContent = opening ? '\u2212' : '+'
-    button.classList.toggle('active', opening)
-    button.setAttribute('aria-expanded', opening)
-})
+
+    slider.max = count - 1
+    slider.value = slider.max
+    slider.onfocus = slider.oninput = () => show(slider.valueAsNumber)
+    slider.onpointermove = event => {
+        const index = Math.floor(event.offsetX * count / slider.clientWidth)
+        show(Math.min(count - 1, Math.max(0, index)))
+    }
+    slider.onblur = slider.onpointerleave = () => show()
+    show()
+}

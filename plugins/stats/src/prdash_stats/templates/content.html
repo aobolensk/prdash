@@ -1,147 +1,159 @@
 {% load dashboard_tags %}
 {% if error %}
 <p class="stats-error" role="alert">PR statistics unavailable: {{ error }}</p>
-{% elif not repos %}
-<p class="empty-state">Enable a repository in the sidebar to see statistics.</p>
+{% elif not repositories %}
+<p class="empty-state" data-no-repos>Enable a repository in the sidebar to see statistics.</p>
 {% else %}
-<!-- Quick Stats -->
-<div class="quick-stats-grid">
-    <div class="stat-card">
-        <div class="stat-value">{{ quick_stats.open_count }}</div>
-        <div class="stat-label">Open PRs now</div>
-    </div>
-    <div class="stat-card stat-card-success">
-        <div class="stat-value">{{ quick_stats.merged_count }}</div>
-        <div class="stat-label">Merged</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-value">{% if quick_stats.merged_count %}{{ quick_stats.avg_merge_time_hours|hours_display }}{% else %}-{% endif %}</div>
-        <div class="stat-label">Avg Merge Time</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-value">{{ velocity_stats.avg_prs_per_week|floatformat:1 }}</div>
-        <div class="stat-label">Opened/Week</div>
-    </div>
-</div>
-
-<!-- Charts Row -->
-<div class="stats-row">
-    <!-- Velocity Chart -->
-    <div class="stats-section stats-section-wide">
-        <h2 class="stats-section-title">Velocity</h2>
-
-        <div class="chart-row">
-            <div class="chart-container">
-                <canvas id="velocityChart"></canvas>
-            </div>
-            <div class="chart-container">
-                <canvas id="linesChart"></canvas>
-            </div>
+<div class="stats-stack" data-expires="{{ expires_at }}">
+    <dl class="stats-metrics">
+        <div>
+            <dt>
+                <svg aria-hidden="true" viewBox="0 0 24 24" class="stats-open">
+                    <circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="19" r="3"/>
+                    <path d="M6 8v8m12 0V9a4 4 0 0 0-4-4h-2m3-3-3 3 3 3"/>
+                </svg>
+                Open PRs now
+            </dt>
+            <dd>{{ open_count }}</dd>
         </div>
-
-        <script type="application/json" id="velocityData">
-        {
-            "labels": [{% for period in velocity_stats.period_data %}"{{ period.period_start|date:'M j' }}{% if days == -1 %}, {{ period.period_start|date:'Y' }}{% endif %}"{% if not forloop.last %}, {% endif %}{% endfor %}],
-            "opened": [{% for period in velocity_stats.period_data %}{{ period.opened }}{% if not forloop.last %}, {% endif %}{% endfor %}],
-            "merged": [{% for period in velocity_stats.period_data %}{{ period.merged }}{% if not forloop.last %}, {% endif %}{% endfor %}],
-            "linesAdded": [{% for period in velocity_stats.period_data %}{{ period.lines_added }}{% if not forloop.last %}, {% endif %}{% endfor %}],
-            "linesRemoved": [{% for period in velocity_stats.period_data %}{{ period.lines_removed }}{% if not forloop.last %}, {% endif %}{% endfor %}]
-        }
-        </script>
-
-        <div class="velocity-summary">
-            <span class="summary-item">
-                <strong>{{ velocity_stats.total_lines_changed|floatformat:0 }}</strong> lines changed in new PRs
-            </span>
-            <span class="summary-item">
-                <strong>{{ velocity_stats.avg_prs_per_period|floatformat:1 }}</strong> PRs/{% if velocity_stats.granularity == "day" %}day{% else %}week{% endif %} avg
-            </span>
+        <div>
+            <dt>
+                <svg aria-hidden="true" viewBox="0 0 24 24" class="stats-merged">
+                    <circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="15" r="3"/>
+                    <path d="M6 8v8m0-8c0 4 4 7 9 7"/>
+                </svg>
+                Merged PRs
+            </dt>
+            <dd>{{ merged_count }}</dd>
         </div>
-    </div>
-</div>
-
-<!-- Two Column Row -->
-<div class="stats-row stats-row-2col">
-    <!-- Repository Breakdown -->
-    <div class="stats-section">
-        <h2 class="stats-section-title">Repository Breakdown</h2>
-
-        {% if repo_stats.total_open or repo_stats.total_merged %}
-        <div class="chart-container chart-container-small">
-            <canvas id="repoChart"></canvas>
+        <div>
+            <dt>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+                </svg>
+                Avg. time to merge
+            </dt>
+            <dd>{% if merged_count %}{{ avg_merge_time_hours|hours_display }}{% else %}-{% endif %}</dd>
         </div>
+        <div>
+            <dt>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <path d="M3 19V5m0 14h18M8 15v-4m5 4V5m5 10V8"/>
+                </svg>
+                Opened per week
+            </dt>
+            <dd>{{ avg_prs_per_week|floatformat:1 }}</dd>
+        </div>
+    </dl>
 
-        {{ repo_stats.chart|json_script:"repoData" }}
-        {% endif %}
-
-        <div class="repo-list-stats">
-            {% for repo in repo_stats.repos %}
-            <div class="repo-stat-item">
-                <span class="repo-stat-name">{{ repo.full_name }}</span>
-                <span class="repo-stat-counts">
-                    <span class="repo-stat-open">{{ repo.open_count }} open</span>
-                    <span class="repo-stat-merged">{{ repo.merged_count }} merged</span>
+    {% if periods %}
+    {{ periods|json_script:"stats-periods" }}
+    <div class="stats-pair">
+        {% for title, series in charts %}
+        <figure class="stats-section">
+            <figcaption>
+                <h2>{{ title }}</h2>
+                {% if forloop.first %}
+                <span>
+                    {% if daily %}{{ avg_prs_per_day|floatformat:1 }} opened per day{% else %}Weekly{% endif %} (UTC)
                 </span>
+                {% else %}
+                <span>{{ total_lines_changed|floatformat:"0g" }} in new PRs</span>
+                {% endif %}
+            </figcaption>
+            <div class="stats-legend">
+                {% for key in series %}
+                <button type="button" data-series="{{ key }}" aria-pressed="true">
+                    {{ key|capfirst }} <strong>-</strong>
+                </button>
+                {% endfor %}
+                <span class="stats-date">Total</span>
             </div>
-            {% endfor %}
-        </div>
-
-        <div class="repo-totals">
-            <span><strong>{{ repo_stats.total_open }}</strong> total open</span>
-            <span><strong>{{ repo_stats.total_merged }}</strong> total merged</span>
-        </div>
+            <div class="stats-scale" aria-hidden="true"></div>
+            <div class="stats-plot">
+                <svg aria-hidden="true" preserveAspectRatio="none"></svg>
+                <input type="range" min="0"
+                       aria-label="{{ title }} by {% if daily %}day{% else %}week{% endif %} in UTC">
+            </div>
+            <div class="stats-dates" aria-hidden="true"></div>
+        </figure>
+        {% endfor %}
     </div>
-    <!-- PR Health -->
-    <div class="stats-section">
-        <h2 class="stats-section-title">PR Health</h2>
+    {% else %}
+    <p class="empty-state">No PR activity in the enabled repositories.</p>
+    {% endif %}
 
-        <div class="health-summary health-summary-clickable">
-            <button class="health-stat health-stat-warning" data-toggle="aging-section" aria-expanded="false" type="button">
-                <div class="health-stat-value">{{ health_stats.aging_prs|length }}</div>
-                <div class="health-stat-label">Aging PRs (14d+)</div>
-                <span class="health-stat-icon">+</span>
-            </button>
-            <button class="health-stat health-stat-danger" data-toggle="failing-ci-section" aria-expanded="false" type="button">
-                <div class="health-stat-value">{{ health_stats.failing_ci_prs|length }}</div>
-                <div class="health-stat-label">Failing CI</div>
-                <span class="health-stat-icon">+</span>
-            </button>
-        </div>
-
-        <div id="aging-section" class="health-collapsible" style="display: none;">
-            {% if health_stats.aging_prs %}
-            <div class="aging-list">
-                <h3 class="leaderboard-title">PRs by Age</h3>
-
-                {% for aging in health_stats.aging_prs %}
-                <div class="aging-item">
-                    <span class="aging-badge {% if aging.age_days >= 30 %}aging-badge-danger{% else %}aging-badge-warning{% endif %}">{{ aging.age_days }}d</span>
-                    <a href="{{ aging.pr.url }}" target="_blank" class="aging-title">{{ aging.pr.title|truncatechars:50 }}</a>
-                    <span class="aging-repo">{{ aging.pr.repo_owner }}/{{ aging.pr.repo_name }}</span>
-                </div>
-                {% endfor %}
+    <div class="stats-pair">
+        <section class="stats-section">
+            <h2>Repositories</h2>
+            <div class="stats-scroll">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Repository</th>
+                            <th class="stats-open">Open now</th>
+                            <th class="stats-merged">Merged</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for repo in repositories %}
+                        <tr>
+                            <th scope="row">
+                                {{ repo.full_name }}
+                                {% if repositories.0.total %}
+                                <svg aria-hidden="true" viewBox="0 0 {{ repositories.0.total }} 1"
+                                     preserveAspectRatio="none">
+                                    <rect class="stats-open" width="{{ repo.open_count }}" height="1"/>
+                                    <rect class="stats-merged" x="{{ repo.open_count }}"
+                                          width="{{ repo.merged_count }}" height="1"/>
+                                </svg>
+                                {% endif %}
+                            </th>
+                            <td>{{ repo.open_count }}</td>
+                            <td>{{ repo.merged_count }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
             </div>
-            {% else %}
-            <p class="stats-empty">No aging PRs - great job keeping things moving!</p>
-            {% endif %}
-        </div>
+        </section>
 
-        <div id="failing-ci-section" class="health-collapsible" style="display: none;">
-            {% if health_stats.failing_ci_prs %}
-            <div class="aging-list">
-                <h3 class="leaderboard-title">PRs with Failing CI</h3>
-                {% for pr in health_stats.failing_ci_prs %}
-                <div class="aging-item">
-                    <span class="aging-badge aging-badge-danger">CI</span>
-                    <a href="{{ pr.url }}" target="_blank" class="aging-title">{{ pr.title|truncatechars:50 }}</a>
-                    <span class="aging-repo">{{ pr.repo_owner }}/{{ pr.repo_name }}</span>
-                </div>
-                {% endfor %}
-            </div>
-            {% else %}
-            <p class="stats-empty">No PRs with failing CI</p>
-            {% endif %}
-        </div>
+        <section class="stats-section">
+            <h2>PR Health</h2>
+            <details{% if aging_prs %} open{% endif %}>
+                <summary>Open for 14 days or more <strong class="stats-aging">{{ aging_prs|length }}</strong></summary>
+                <ul class="stats-scroll">
+                    {% for item in aging_prs %}
+                    <li>
+                        <a href="{{ item.pr.url }}" target="_blank" rel="noopener">
+                            {{ item.pr.title }}
+                            <small>{{ item.pr.repo_owner }}/{{ item.pr.repo_name }}</small>
+                        </a>
+                        <strong class="{% if item.age_days >= 30 %}stats-failing{% else %}stats-aging{% endif %}">
+                            {{ item.age_days }}d
+                        </strong>
+                    </li>
+                    {% empty %}
+                    <li>No PRs open for 14 days or more.</li>
+                    {% endfor %}
+                </ul>
+            </details>
+            <details{% if failing_ci_prs and not aging_prs %} open{% endif %}>
+                <summary>Failing CI <strong class="stats-failing">{{ failing_ci_prs|length }}</strong></summary>
+                <ul class="stats-scroll">
+                    {% for pr in failing_ci_prs %}
+                    <li>
+                        <a href="{{ pr.url }}" target="_blank" rel="noopener">
+                            {{ pr.title }}
+                            <small>{{ pr.repo_owner }}/{{ pr.repo_name }}</small>
+                        </a>
+                    </li>
+                    {% empty %}
+                    <li>No PRs with failing CI.</li>
+                    {% endfor %}
+                </ul>
+            </details>
+        </section>
     </div>
 </div>
 {% endif %}

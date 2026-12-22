@@ -1,18 +1,19 @@
 {% url 'dashboard:plugin_panel' plugin_id=plugin_id name='stats' as panel_url %}
-<prdash-stats data-ttl="{{ ttl }}"
-              data-content="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days={{ period }}"
+<prdash-stats data-content="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='content' %}?days={{ period }}"
               data-reviews="{% url 'dashboard:plugin_route' plugin_id=plugin_id route='reviews' %}?days={{ period }}">
-    <div class="stats-header" hx-target="#pr-content" hx-sync="#pr-content:replace">
+    <div class="content-header" hx-target="#pr-content" hx-sync="#pr-content:replace">
         <h1>PR Statistics</h1>
-        <nav class="time-filter" aria-label="Period in UTC" hx-push-url="true">
-            {% for value in periods %}
-            <a href="{{ panel_url }}?days={{ value }}" hx-get="{{ panel_url }}?days={{ value }}"
-               class="btn btn-small {% if value == period %}btn-primary{% else %}btn-secondary{% endif %}"
-               {% if value == period %}aria-current="page"{% endif %}>
-                {% if value == 'all' %}All Time{% else %}{{ value }}d{% endif %}
-            </a>
-            {% endfor %}
-        </nav>
+        <div class="filter-toolbar">
+            <nav class="tab-navigation" aria-label="Period in UTC" hx-push-url="true">
+                {% for value in periods %}
+                <a href="{{ panel_url }}?days={{ value }}" hx-get="{{ panel_url }}?days={{ value }}"
+                   class="tab{% if value == period %} active{% endif %}"
+                   {% if value == period %}aria-current="page"{% endif %}>
+                    {% if value == 'all' %}All time{% else %}{{ value }}d{% endif %}
+                </a>
+                {% endfor %}
+            </nav>
+        </div>
         <div class="refresh-wrapper">
             <button class="btn btn-secondary btn-icon-square" id="pr-refresh-btn" type="button"
                     title="Refresh (R)" aria-label="Refresh">
