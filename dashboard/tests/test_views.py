@@ -328,6 +328,24 @@ class HTMXResponseTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, 'dashboard/partials/_pr_content.html')
 
+    @patch('dashboard.views.GitHubClient')
+    def test_pr_count_outlasts_slower_tab_refresh(self, mock_github_client):
+        mock_client = MagicMock()
+        mock_client.get_all_review_requests.return_value = [PluginPrListPageViewTests.make_pr(n) for n in range(3)]
+        mock_client.get_all_user_prs.return_value = []
+        mock_client.get_username.return_value = 'testuser'
+        mock_client.errors = []
+        mock_client.warnings = []
+        mock_client.get_notification_triggers.return_value = {}
+        mock_github_client.return_value = mock_client
+
+        self.client.get(reverse('dashboard:review_requests_list'), HTTP_HX_REQUEST='true')
+        later = timezone.now().timestamp() + 30 * 60
+        with patch('django.core.cache.backends.locmem.time.time', return_value=later):
+            response = self.client.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
+
+        self.assertEqual(json.loads(response.headers['HX-Trigger'])['prCounts']['review_requests'], 3)
+
     @patch('requests.Session.post')
     @patch('requests.Session.get')
     def test_incomplete_search_preserves_the_last_complete_pr_list(self, get, post):

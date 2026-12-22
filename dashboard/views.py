@@ -52,7 +52,7 @@ from prdash.plugin_api import (
     PullRequestQuery,
 )
 
-PR_COUNT_CACHE_TTL = 300  # 5 minutes
+PR_COUNT_CACHE_TTL = None  # Kept until the next fetch or a repo edit, since tabs refresh at different rates
 PR_RESULTS_CACHE_TTL = 3600  # 1 hour, fallback for failed refreshes
 PR_SNAPSHOT_CACHE_TTL = 86400  # 1 day, the list a fetch-on-demand page renders
 PR_FETCH_JOB_RETENTION = 3600  # Seconds a finished fetch job stays queryable
