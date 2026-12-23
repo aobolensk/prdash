@@ -85,7 +85,7 @@
                     </a>
                 {% endif %}
                 {% if pr.mergeable == 'CONFLICTING' %}
-                    <span class="pr-conflicts">Conflicts</span>
+                    <span class="pr-conflicts">&#9888; Conflicts</span>
                 {% endif %}
                 {% if not guest_mode %}{% plugin_slot 'pr_card.badges' pr=pr %}{% endif %}
                 {% if pr.stack or pr.linked_issues or pr.dependencies or pr.branch_name %}
