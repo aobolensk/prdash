@@ -60,10 +60,10 @@
                 {% if not guest_mode %}{% plugin_slot 'pr_card.meta' pr=pr %}{% endif %}
                 {% include 'dashboard/partials/_comment_count.html' with count=pr.review_status.comment_count %}
                 {% if pr.review_status.state == 'changes_requested' %}
-                    <span class="pr-review pr-review-changes_requested">Changes requested</span>
+                    <span class="pr-review pr-review-changes_requested">&#10007; Changes requested</span>
                 {% endif %}
                 {% if pr.review_status.approval_count > 0 %}
-                    <span class="pr-review {% if pr.review_status.state == 'approved' and pr.review_status.review_decision != 'REVIEW_REQUIRED' %}pr-review-approved{% else %}pr-review-approved-partial{% endif %}" title="Approved by {{ pr.review_status.approvers|join:', ' }}">Approved{% if pr.review_status.approval_count > 1 %} ({{ pr.review_status.approval_count }}){% endif %}</span>
+                    <span class="pr-review {% if pr.review_status.state == 'approved' and pr.review_status.review_decision != 'REVIEW_REQUIRED' %}pr-review-approved{% else %}pr-review-approved-partial{% endif %}" title="Approved by {{ pr.review_status.approvers|join:', ' }}">&#10003; Approved{% if pr.review_status.approval_count > 1 %} ({{ pr.review_status.approval_count }}){% endif %}</span>
                 {% endif %}
                 {% if pr.draft %}
                     <span class="pr-draft">Draft</span>
