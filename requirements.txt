@@ -1,6 +1,6 @@
 cryptography==51.0.1
 Django==6.1.4
-django-allauth==65.23.1
+django-allauth==65.23.2
 django-htmx==1.29.0
 packaging==26.4
 python-decouple==3.8
