@@ -1490,12 +1490,17 @@ body:has(.dashboard-layout) {
 }
 
 .pr-linked-issues,
+.pr-mentioned-issues,
 .pr-dependencies {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 4px;
     max-width: 100%;
+}
+
+.pr-mentioned-issues {
+    color: var(--color-text-muted);
 }
 
 .pr-dependency {

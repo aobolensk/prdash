@@ -218,7 +218,7 @@ document.addEventListener('contextmenu', markPrLinkRead);
 
 // ---- Instant client-side fuzzy search over PRs on the current page ----
 // Fields highlighted (and, per-field, where a matched window is drawn).
-const PR_HL_SELECTOR = '.pr-title, .pr-repo, .pr-number, .pr-author, .pr-branch-name, .pr-linked-issues, .pr-label';
+const PR_HL_SELECTOR = '.pr-title, .pr-repo, .pr-number, .pr-author, .pr-branch-name, .pr-linked-issues, .pr-mentioned-issues, .pr-label';
 const PR_STATUS_FILTERS = [
     'approved', 'has conflicts', 'changes requested', 'not reviewed', 'ci failing',
     'ci pending', 'draft', 'auto-merge enabled', 'queued to merge'

@@ -1225,6 +1225,9 @@ class PluginManager:
                 item['linked_issues'] = [
                     LinkedIssue(**linked) for linked in item.get('linked_issues', [])
                 ]
+                item['mentioned_issues'] = [
+                    LinkedIssue(**mentioned) for mentioned in item.get('mentioned_issues') or []
+                ]
                 item['dependencies'] = [
                     PullRequestDependency(**dependency) for dependency in item.get('dependencies') or []
                 ]

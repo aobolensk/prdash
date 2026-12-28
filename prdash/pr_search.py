@@ -35,6 +35,7 @@ def search_haystack(pr):
         parts.append(f"{_get(pr, 'branch_name')} ")
     parts.extend(f"{_get(label, 'name', '')} " for label in _get(pr, 'labels', None) or ())
     parts.extend(f"#{_get(issue, 'number', '')} " for issue in _get(pr, 'linked_issues', None) or ())
+    parts.extend(f"#{_get(issue, 'number', '')} " for issue in _get(pr, 'mentioned_issues', None) or ())
     return ''.join(parts)
 
 

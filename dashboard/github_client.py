@@ -26,6 +26,7 @@ GITHUB_PROVIDER = 'github'
 MERGED_PR_LIMIT = 200
 USERNAME_CACHE_TTL_SECONDS = 86400
 GRAPHQL_PR_BATCH_SIZE = 25
+GRAPHQL_INT_MAX = 2**31 - 1
 GRAPHQL_REVIEW_PAGE_SIZE = 100
 SEARCH_PAGE_SIZE = 100
 MAX_SEARCH_RESULTS = 1000
@@ -46,6 +47,16 @@ MARKDOWN_PULL_REQUEST_LINK_RE = re.compile(
     r'\[[^\]]*\]\((https?://github\.com/[a-z0-9-]+/[a-z0-9_.-]+/(?:pull|pulls)/\d+)\)',
     re.IGNORECASE,
 )
+ISSUE_REFERENCE_RE = re.compile(
+    r'''(?ix)
+    https?://github\.com/(?P<url_owner>[a-z0-9-]+)/(?P<url_repo>[a-z0-9_.-]+)/issues/(?P<url_number>\d+)
+    |
+    (?<![\w/#&.-])(?:(?P<owner>[a-z0-9-]+)/(?P<repo>[a-z0-9_.-]+))?\#(?P<number>\d+)(?![a-z0-9])
+    '''
+)
+MARKDOWN_CODE_OR_COMMENT_RE = re.compile(r'```.*?```|~~~.*?~~~|`[^`\n]*`|<!--.*?-->', re.DOTALL)
+MARKDOWN_LINK_RE = re.compile(r'\[[^\]]*\]\((https?://[^\s)]+)[^)]*\)', re.IGNORECASE)
+MENTIONED_ISSUE_LIMIT = 10
 
 PR_CI_FIELDS = '''
     commits(last: 1) {
@@ -195,11 +206,28 @@ def _is_hidden_check(error: dict) -> bool:
     )
 
 
-def _is_unresolved_dependency(error: dict) -> bool:
-    """Dependency references may point to issues or inaccessible repos, which resolve to no PR."""
+def _is_unresolved_reference(error: dict) -> bool:
+    """Body references may point to missing numbers or inaccessible repos, which resolve to nothing.
+
+    A mention alone (alias m<index>) also resolves to nothing when access is denied, e.g. by SAML.
+    """
     path = error.get('path') or []
     error_type = error.get('type') or (error.get('extensions') or {}).get('code')
-    return error_type == 'NOT_FOUND' and path[1:] in ([], ['pullRequest'])
+    if path[1:] not in ([], ['issueOrPullRequest']):
+        return False
+    return error_type == 'NOT_FOUND' or (error_type == 'FORBIDDEN' and bool(path) and str(path[0]).startswith('m'))
+
+
+def _reference_target(reference: re.Match, owner: str, name: str) -> tuple[str, str, int] | None:
+    """Owner, name, and number of a body reference, None when GraphQL Int cannot hold the number."""
+    digits = reference.group('url_number') or reference.group('number')
+    if len(digits) > len(str(GRAPHQL_INT_MAX)) or int(digits) > GRAPHQL_INT_MAX:
+        return None
+    return (
+        reference.group('url_owner') or reference.group('owner') or owner,
+        reference.group('url_repo') or reference.group('repo') or name,
+        int(digits),
+    )
 
 
 PR_ACTIVITY_FIELDS = '''
@@ -290,6 +318,15 @@ class LinkedIssue:
     """Represents a linked issue."""
     number: int
     url: str
+
+    @property
+    def repo_full_name(self) -> str:
+        return '/'.join(self.url.split('/')[3:5])
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        repo_owner, repo_name = self.url.split('/')[3:5]
+        return repo_owner.casefold(), repo_name.casefold(), self.number
 
 
 @dataclass(slots=True)
@@ -382,6 +419,7 @@ class PullRequestInfo:
     auto_merge_enabled_by: Optional[str] = None
     is_queued: bool = False
     linked_issues: list[LinkedIssue] = None
+    mentioned_issues: list[LinkedIssue] = None
     dependencies: list[PullRequestDependency] = None
     stack: Optional[PullRequestStack] = None
     last_commit_at: Optional[datetime] = None
@@ -391,6 +429,8 @@ class PullRequestInfo:
     def __post_init__(self):
         if self.linked_issues is None:
             self.linked_issues = []
+        if self.mentioned_issues is None:
+            self.mentioned_issues = []
         if self.dependencies is None:
             self.dependencies = []
 
@@ -749,7 +789,7 @@ class GitHubClient:
             if progress:
                 progress('Fetching PR details', done, len(all_prs))
 
-        self._attach_dependency_statuses(result)
+        self._resolve_body_references(result)
         return result
 
     @staticmethod
@@ -803,9 +843,10 @@ class GitHubClient:
         seen = set()
 
         def add_reference(reference):
-            ref_owner = reference.group('url_owner') or reference.group('owner') or owner
-            ref_name = reference.group('url_repo') or reference.group('repo') or name
-            number = int(reference.group('url_number') or reference.group('number'))
+            target = _reference_target(reference, owner, name)
+            if not target:
+                return
+            ref_owner, ref_name, number = target
             if ref_owner.casefold() == owner.casefold() and ref_name.casefold() == name.casefold():
                 ref_owner, ref_name = owner, name
             key = (ref_owner.casefold(), ref_name.casefold(), number)
@@ -848,6 +889,31 @@ class GitHubClient:
         return dependencies
 
     @staticmethod
+    def _parse_mentioned_issues(
+        body: Optional[str], owner: str, name: str, closing_issues: list[LinkedIssue],
+    ) -> list[LinkedIssue]:
+        """Find references GitHub autolinks outside code, PRs among them are dropped once resolved."""
+        if not body:
+            return []
+
+        seen = {issue.url.casefold() for issue in closing_issues}
+        mentioned = []
+        body = MARKDOWN_LINK_RE.sub(r'\1', MARKDOWN_CODE_OR_COMMENT_RE.sub(' ', body))
+        for reference in ISSUE_REFERENCE_RE.finditer(body):
+            target = _reference_target(reference, owner, name)
+            if not target:
+                continue
+            ref_owner, ref_name, number = target
+            url = f'https://github.com/{ref_owner}/{ref_name}/issues/{number}'
+            if url.casefold() in seen:
+                continue
+            seen.add(url.casefold())
+            mentioned.append(LinkedIssue(number=number, url=url))
+            if len(mentioned) == MENTIONED_ISSUE_LIMIT:
+                break
+        return mentioned
+
+    @staticmethod
     def _parse_pull_request_stack(pr_data: dict) -> Optional[PullRequestStack]:
         """Build the stack map of a PR from its GraphQL stack and stackEntry fields."""
         stack_data = pr_data.get('stack')
@@ -881,75 +947,79 @@ class GitHubClient:
             layers=layers,
         )
 
-    def _attach_dependency_statuses(self, prs: list[PullRequestInfo]) -> None:
-        """Resolve referenced PRs in bounded GraphQL batches and omit issue references."""
-        dependencies = {}
+    def _resolve_body_references(self, prs: list[PullRequestInfo]) -> None:
+        """Resolve dependencies and mentioned issues in bounded GraphQL batches, dropping the wrong kind."""
+        kinds = {}
         for pr in prs:
             for dependency in pr.dependencies:
-                dependencies.setdefault(dependency.key, dependency)
+                kinds[dependency.key] = 'd'
+            for issue in pr.mentioned_issues:
+                kinds.setdefault(issue.key, 'm')
 
-        if not dependencies:
+        if not kinds:
             return
 
-        dependency_items = list(dependencies.items())
-        resolved = {}
-        for batch in self._iter_chunks(dependency_items, GRAPHQL_PR_BATCH_SIZE):
-            selections = []
-            aliases = {}
-            for index, (key, dependency) in enumerate(batch):
-                alias = f'd{index}'
-                aliases[alias] = key
-                selections.append(f'''
-                    {alias}: repository(
-                        owner: {json.dumps(dependency.repo_owner)}
-                        name: {json.dumps(dependency.repo_name)}
-                    ) {{
-                        pullRequest(number: {dependency.number}) {{
-                            state
-                            mergedAt
-                        }}
-                    }}
-                ''')
-
-            query = f'''
-                query {{
-                    {' '.join(selections)}
-                }}
-            '''
-            data = self._post_graphql(
-                query,
-                operation='PR dependency status GraphQL query',
-                ignore_error=_is_unresolved_dependency,
-            )
-            if not isinstance(data, dict):
-                for key, _ in batch:
-                    resolved[key] = 'unknown'
-                continue
-
-            query_data = data.get('data')
-            if not isinstance(query_data, dict):
-                for key, _ in batch:
-                    resolved[key] = 'unknown'
-                continue
-            for alias, key in aliases.items():
-                pr_data = (query_data.get(alias) or {}).get('pullRequest')
-                if not pr_data:
-                    continue
-                if pr_data.get('mergedAt'):
-                    resolved[key] = 'merged'
-                else:
-                    state = (pr_data.get('state') or '').lower()
-                    if state in {'open', 'closed'}:
-                        resolved[key] = state
+        batches = list(self._iter_chunks(list(kinds.items()), GRAPHQL_PR_BATCH_SIZE))
+        statuses = {}
+        issues = {}
+        for _, (batch_statuses, batch_issues) in self._fetch_concurrently(batches, self._resolve_body_reference_batch):
+            statuses.update(batch_statuses)
+            issues.update(batch_issues)
 
         for pr in prs:
             valid_dependencies = []
             for dependency in pr.dependencies:
-                status = resolved.get(dependency.key)
+                status = statuses.get(dependency.key)
                 if status is not None:
                     dependency.status = status
                     valid_dependencies.append(dependency)
             pr.dependencies = valid_dependencies
+
+            seen = {issue.url.casefold() for issue in pr.linked_issues}
+            mentioned_issues = []
+            for issue in pr.mentioned_issues:
+                resolved_issue = issues.get(issue.key)
+                if resolved_issue and resolved_issue.url.casefold() not in seen:
+                    seen.add(resolved_issue.url.casefold())
+                    mentioned_issues.append(resolved_issue)
+            pr.mentioned_issues = mentioned_issues
+
+    @staticmethod
+    def _body_reference_query(batch: list[tuple[tuple[str, str, int], str]]) -> str:
+        selections = [
+            f'{kind}{index}: repository(owner: {json.dumps(ref_owner)}, name: {json.dumps(ref_name)}) {{ '
+            f'issueOrPullRequest(number: {number}) {{ __typename '
+            f'... on Issue {{ number url }} ... on PullRequest {{ state mergedAt }} }} }}'
+            for index, ((ref_owner, ref_name, number), kind) in enumerate(batch)
+        ]
+        return f"query {{ {' '.join(selections)} }}"
+
+    def _resolve_body_reference_batch(
+        self, batch: list[tuple[tuple[str, str, int], str]],
+    ) -> tuple[dict[tuple, str], dict[tuple, LinkedIssue]]:
+        """Dependency status and issue by key, the canonical issue may differ after a rename or transfer."""
+        statuses = {key: 'unknown' for key, kind in batch if kind == 'd'}
+        issues = {}
+        pages = self._query_batch(
+            batch, self._body_reference_query,
+            operation='PR body reference GraphQL query', ignore_error=_is_unresolved_reference,
+        )
+        for half, data in pages:
+            for index, (key, kind) in enumerate(half):
+                statuses.pop(key, None)
+                item = ((data or {}).get(f'{kind}{index}') or {}).get('issueOrPullRequest')
+                if not item:
+                    continue
+                if item.get('__typename') == 'Issue':
+                    if item.get('url') and isinstance(item.get('number'), int):
+                        issues[key] = LinkedIssue(number=item['number'], url=item['url'])
+                elif item.get('mergedAt'):
+                    statuses[key] = 'merged'
+                else:
+                    state = (item.get('state') or '').lower()
+                    if state in {'open', 'closed'}:
+                        statuses[key] = state
+        return statuses, issues
 
     def _paginate_pr_review_connections_batch(
         self, pr_nodes: list[tuple[dict, str, str]]
@@ -1319,6 +1389,7 @@ class GitHubClient:
                 for issue in pr_data.get('closingIssuesReferences', {}).get('nodes', [])
                 if issue
             ]
+            mentioned_issues = self._parse_mentioned_issues(pr_data.get('body'), owner, name, linked_issues)
             stack = self._parse_pull_request_stack(pr_data)
             dependencies = self._parse_pull_request_dependencies(
                 pr_data.get('body'), owner, name,
@@ -1353,6 +1424,7 @@ class GitHubClient:
                 auto_merge_enabled_by=auto_merge_enabled_by,
                 is_queued=is_queued,
                 linked_issues=linked_issues,
+                mentioned_issues=mentioned_issues,
                 dependencies=dependencies,
                 stack=stack,
                 last_commit_at=last_commit_at,

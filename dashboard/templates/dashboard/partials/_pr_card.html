@@ -88,16 +88,24 @@
                     <span class="pr-conflicts">&#9888; Conflicts</span>
                 {% endif %}
                 {% if not guest_mode %}{% plugin_slot 'pr_card.badges' pr=pr %}{% endif %}
-                {% if pr.stack or pr.linked_issues or pr.dependencies or pr.branch_name %}
+                {% if pr.stack or pr.linked_issues or pr.mentioned_issues or pr.dependencies or pr.branch_name %}
                     <span class="pr-branch-group">
                         {% if pr.stack %}{% include 'dashboard/partials/_pr_stack.html' with stack=pr.stack %}{% endif %}
                         {% if pr.linked_issues %}
-                            <span class="pr-linked-issues">
+                            <span class="pr-linked-issues" aria-label="Closes on merge">
                                 <svg class="pr-issue-icon" width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
                                     <path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"></path>
                                     <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"></path>
                                 </svg>
-                                {% for issue in pr.linked_issues %}<a href="{{ issue.url }}" target="_blank" rel="noopener" class="pr-issue-link">#{{ issue.number }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}
+                                {% for issue in pr.linked_issues %}<a href="{{ issue.url }}" target="_blank" rel="noopener" class="pr-issue-link" title="Closes #{{ issue.number }} on merge">#{{ issue.number }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}
+                            </span>
+                        {% endif %}
+                        {% if pr.mentioned_issues %}
+                            <span class="pr-mentioned-issues" aria-label="Mentioned issues">
+                                <svg class="pr-issue-icon" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                    <path d="M2.75 3.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-2.5a.75.75 0 0 1 1.5 0v2.5A1.75 1.75 0 0 1 13.25 13H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 14.543V13H2.75A1.75 1.75 0 0 1 1 11.25v-7.5C1 2.784 1.784 2 2.75 2h5.5a.75.75 0 0 1 0 1.5ZM16 1.25v4.146a.25.25 0 0 1-.427.177L14.03 4.03l-3.75 3.75a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l3.75-3.75-1.543-1.543A.25.25 0 0 1 11.604 1h4.146a.25.25 0 0 1 .25.25Z"></path>
+                                </svg>
+                                {% for issue in pr.mentioned_issues %}<a href="{{ issue.url }}" target="_blank" rel="noopener" class="pr-issue-link" title="Mentions {% if issue.repo_full_name|lower != pr.repo_full_name|lower %}{{ issue.repo_full_name }}{% endif %}#{{ issue.number }}, merging does not close it">{% if issue.repo_full_name|lower != pr.repo_full_name|lower %}{{ issue.repo_full_name }}{% endif %}#{{ issue.number }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}
                             </span>
                         {% endif %}
                         {% if pr.dependencies %}

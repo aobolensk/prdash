@@ -11,12 +11,15 @@ from django.utils import timezone
 
 from dashboard.github_client import (
     CIStatus,
+    GRAPHQL_INT_MAX,
     GRAPHQL_PR_BATCH_SIZE,
+    MENTIONED_ISSUE_LIMIT,
     GitHubClient,
+    LinkedIssue,
     PullRequestInfo,
     ReviewStatus,
     _is_hidden_check,
-    _is_unresolved_dependency,
+    _is_unresolved_reference,
 )
 from dashboard.github_transport import GRAPHQL_RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, GitHubError, summarize_response
 from dashboard.models import PersonalAccessToken
@@ -220,13 +223,14 @@ class GitHubClientCIStatusTests(TestCase):
         self.assertFalse(_is_hidden_check({**error, 'type': 'NOT_FOUND'}))
         self.assertFalse(_is_hidden_check({**error, 'path': ['r6', 'pullRequest']}))
 
-    def test_unresolved_dependency_error_matches_only_missing_pr_or_repo(self):
-        error = {'type': 'NOT_FOUND', 'path': ['d2', 'pullRequest']}
+    def test_unresolved_reference_error_matches_only_missing_item_or_repo(self):
+        error = {'type': 'NOT_FOUND', 'path': ['d2', 'issueOrPullRequest']}
 
-        self.assertTrue(_is_unresolved_dependency(error))
-        self.assertTrue(_is_unresolved_dependency({**error, 'path': ['d0']}))
-        self.assertFalse(_is_unresolved_dependency({**error, 'type': 'FORBIDDEN'}))
-        self.assertFalse(_is_unresolved_dependency({**error, 'path': ['d2', 'pullRequest', 'state']}))
+        self.assertTrue(_is_unresolved_reference(error))
+        self.assertTrue(_is_unresolved_reference({**error, 'path': ['d0']}))
+        self.assertFalse(_is_unresolved_reference({**error, 'type': 'FORBIDDEN'}))
+        self.assertTrue(_is_unresolved_reference({'type': 'FORBIDDEN', 'path': ['m2', 'issueOrPullRequest']}))
+        self.assertFalse(_is_unresolved_reference({**error, 'path': ['d2', 'issueOrPullRequest', 'state']}))
 
 
 class GitHubClientTokenTests(TestCase):
@@ -395,7 +399,7 @@ class GitHubClientErrorHandlingTests(TestCase):
         mock_post.side_effect = [transient_response] * GRAPHQL_RETRY_ATTEMPTS + [ok_response, ok_response]
 
         with patch.object(self.client, '_parse_pr_from_graphql', side_effect=lambda data, o, n: data):
-            with patch.object(self.client, '_attach_dependency_statuses'):
+            with patch.object(self.client, '_resolve_body_references'):
                 result = self.client._fetch_multi_repo_prs({('owner', 'repo'): [1, 2]})
 
         self.assertEqual(len(result), 2)
@@ -784,7 +788,7 @@ class GitHubClientReviewPaginationTests(TestCase):
         ]
 
         with patch.object(client, '_parse_pr_from_graphql', side_effect=lambda data, owner, name: data), \
-                patch.object(client, '_attach_dependency_statuses'):
+                patch.object(client, '_resolve_body_references'):
             results = client._fetch_multi_repo_prs({('owner', 'repo'): [41, 42]})
 
         self.assertEqual(len(results), 2)
@@ -1678,6 +1682,110 @@ class GitHubClientStackTests(TestCase):
         restored = PluginManager._hook_value_from_json(PR_LIST_PROCESS_HOOK, payload)
 
         self.assertEqual(restored[0].stack, pr.stack)
+
+
+class GitHubClientMentionedIssueTests(TestCase):
+
+    def _pr(self, body):
+        return GitHubClient(user=None)._parse_pr_from_graphql({
+            'number': 5,
+            'title': 'Change',
+            'body': body,
+            'url': 'https://github.com/org/a/pull/5',
+            'author': {'login': 'someone', 'avatarUrl': ''},
+            'createdAt': '2024-01-01T00:00:00Z',
+            'updatedAt': '2024-01-03T00:00:00Z',
+            'closingIssuesReferences': {'nodes': [{'number': 1, 'url': 'https://github.com/Org/A/issues/1'}]},
+            'reviews': {'nodes': []},
+            'comments': {'totalCount': 0},
+            'reviewThreads': {'totalCount': 0},
+        }, 'org', 'a')
+
+    def test_mentions_skip_closing_issues_code_comments_and_non_references(self):
+        pr = self._pr(
+            'Fixes #1, see #2 and other/repo#3 and https://github.com/org/b/issues/4#issuecomment-9.\n'
+            'Also #2 again, `#6`, <!-- #7 -->, a#8, https://example.com/x#9, &#39;\n'
+            'and [link](https://github.com/org/a/pull/10) and [#12](https://github.com/other/x/issues/12)\n'
+            '```\nstep #11\n```'
+        )
+
+        self.assertEqual([issue.url for issue in pr.mentioned_issues], [
+            'https://github.com/org/a/issues/2',
+            'https://github.com/other/repo/issues/3',
+            'https://github.com/org/b/issues/4',
+            'https://github.com/other/x/issues/12',
+        ])
+
+    def test_mentions_are_capped(self):
+        pr = self._pr(' '.join(f'#{number}' for number in range(2, 30)))
+
+        self.assertEqual(len(pr.mentioned_issues), MENTIONED_ISSUE_LIMIT)
+
+    def test_mentions_skip_numbers_beyond_graphql_int(self):
+        pr = self._pr(f'See #{"9" * 5000}, #{GRAPHQL_INT_MAX + 1} and #2')
+
+        self.assertEqual([issue.url for issue in pr.mentioned_issues], ['https://github.com/org/a/issues/2'])
+
+    def test_resolution_keeps_issues_as_mentions_and_pull_requests_as_dependencies(self):
+        client = GitHubClient(user=None)
+        client._get_token = MagicMock(return_value='token')
+        pr = self._pr('Depends on #2 and #3. Related: #4, #5')
+        response = {'data': {
+            'd0': {'issueOrPullRequest': {'__typename': 'PullRequest', 'state': 'OPEN', 'mergedAt': None}},
+            'd1': {'issueOrPullRequest': {
+                '__typename': 'Issue', 'number': 3, 'url': 'https://github.com/Org/A/issues/3',
+            }},
+            'm2': {'issueOrPullRequest': {
+                '__typename': 'Issue', 'number': 4, 'url': 'https://github.com/Org/A/issues/4',
+            }},
+            'm3': {'issueOrPullRequest': {'__typename': 'PullRequest', 'state': 'OPEN', 'mergedAt': None}},
+        }}
+
+        with patch.object(client, '_post_graphql', return_value=response) as post:
+            client._resolve_body_references([pr])
+
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual([(dependency.number, dependency.status) for dependency in pr.dependencies], [(2, 'open')])
+        self.assertEqual(
+            [(issue.number, issue.url) for issue in pr.mentioned_issues],
+            [(3, 'https://github.com/Org/A/issues/3'), (4, 'https://github.com/Org/A/issues/4')],
+        )
+
+    def test_failed_resolution_drops_mentions_but_keeps_dependencies(self):
+        client = GitHubClient(user=None)
+        client._get_token = MagicMock(return_value='token')
+        pr = self._pr('Depends on #2. See #3')
+
+        with patch.object(client, '_post_graphql', return_value=None):
+            client._resolve_body_references([pr])
+
+        self.assertEqual([(dependency.number, dependency.status) for dependency in pr.dependencies], [(2, 'unknown')])
+        self.assertEqual(pr.mentioned_issues, [])
+
+    def test_card_distinguishes_mentioned_from_closing_issues(self):
+        from django.template.loader import render_to_string
+
+        pr = self._pr('See #3')
+        pr.mentioned_issues = [
+            LinkedIssue(number=3, url='https://github.com/Org/A/issues/3'),
+            LinkedIssue(number=4, url='https://github.com/other/x/issues/4'),
+        ]
+        html = render_to_string('dashboard/partials/_pr_card.html', {'pr': pr})
+
+        self.assertIn('title="Closes #1 on merge">#1</a>', html)
+        self.assertIn('<span class="pr-mentioned-issues" aria-label="Mentioned issues">', html)
+        self.assertIn('title="Mentions #3, merging does not close it">#3</a>', html)
+        self.assertIn('title="Mentions other/x#4, merging does not close it">other/x#4</a>', html)
+
+    def test_mentions_survive_plugin_hook_round_trip(self):
+        from dashboard.plugin_manager import PR_LIST_PROCESS_HOOK, PluginManager
+
+        pr = self._pr('See #3')
+        payload = PluginManager._hook_value_to_json(PR_LIST_PROCESS_HOOK, [pr])
+
+        restored = PluginManager._hook_value_from_json(PR_LIST_PROCESS_HOOK, payload)
+
+        self.assertEqual(restored[0].mentioned_issues, pr.mentioned_issues)
 
 
 class GuestStackTests(TestCase):
