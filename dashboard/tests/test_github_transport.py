@@ -63,6 +63,23 @@ class GitHubTransportTests(SimpleTestCase):
             GitHubTransport('first').get('search/issues')
         self.assertEqual(get.call_count, 4)
 
+    @patch('requests.Session.get')
+    def test_exhausted_quota_waits_until_reset(self, get):
+        now = time()
+        get.side_effect = [
+            Mock(status_code=403, headers={'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': str(int(now) + 600)}),
+            Mock(status_code=200),
+        ]
+        with patch('django.core.cache.backends.locmem.time.time', side_effect=lambda: now):
+            with self.assertRaises(RateLimited):
+                GitHubTransport('token').get('user')
+            now += 590
+            with self.assertRaises(RateLimited):
+                GitHubTransport('token').get('user')
+            now += 11
+            GitHubTransport('token').get('user')
+        self.assertEqual(get.call_count, 2)
+
     @patch('requests.Session.post')
     def test_graphql_rate_limit_preserves_partial_data_and_stops_further_calls(self, post):
         payload = {'data': {'r0': {'name': 'repo'}}, 'errors': [{'extensions': {'code': 'RATE_LIMITED'}}]}

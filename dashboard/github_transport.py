@@ -1,6 +1,7 @@
 """HTTP transport for GitHub REST reads and GraphQL queries."""
 
 import hashlib
+import math
 import random
 import time
 from contextlib import contextmanager
@@ -120,8 +121,12 @@ class GitHubTransport:
         return bool(self.credential_key and cache.get(self._cooldown_key(resource)))
 
     def _cooldown(self, resource, response):
+        headers = response.headers
         try:
-            delay = int(response.headers.get('Retry-After', '0'))
+            if headers.get('Retry-After') is None and headers.get('X-RateLimit-Remaining') == '0':
+                delay = math.ceil(int(headers.get('X-RateLimit-Reset')) - time.time())
+            else:
+                delay = int(headers.get('Retry-After', '0'))
         except (ValueError, TypeError):
             delay = 0
         cache.set(self._cooldown_key(resource), True, max(60, delay))
