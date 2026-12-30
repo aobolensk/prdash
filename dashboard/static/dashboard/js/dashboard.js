@@ -103,6 +103,28 @@ function syncNavigation(layout) {
     });
 }
 
+function initSettingsNav(nav) {
+    const links = Array.from(nav.querySelectorAll('a[href*="#"]'));
+    let active = links.find(link => link.hash === location.hash) || links[0];
+    active.classList.add('active');
+    active.setAttribute('aria-current', 'location');
+
+    // Keep section jumps out of the history used by Back to Dashboard.
+    nav.addEventListener('click', event => {
+        const link = event.target.closest('a[href*="#"]');
+        if (!link || link.pathname !== location.pathname
+            || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        history.replaceState(null, '', link.hash);
+        document.getElementById(link.hash.slice(1)).scrollIntoView({ behavior: 'smooth' });
+        active.classList.remove('active');
+        active.removeAttribute('aria-current');
+        active = link;
+        active.classList.add('active');
+        active.setAttribute('aria-current', 'location');
+    });
+}
+
 function initSidebar(layout) {
     const toggle = document.getElementById('sidebar-toggle');
     const mobile = window.matchMedia('(max-width: 768px)');
@@ -144,7 +166,9 @@ function initSidebar(layout) {
         link.addEventListener('mouseenter', positionLabel);
         link.addEventListener('focus', positionLabel);
     });
-    if (!document.getElementById('pr-content')) return;
+
+    const settingsNav = layout.querySelector('.settings-nav');
+    if (settingsNav && document.getElementById('settings-pat')) initSettingsNav(settingsNav);
 
     // The tabs plugin can handle a sidebar click before it reaches HTMX.
     window.addEventListener('click', event => {
@@ -154,6 +178,8 @@ function initSidebar(layout) {
             toggle.focus();
         }
     }, true);
+
+    if (!document.getElementById('pr-content')) return;
 
     document.body.addEventListener('tabChanged', ({ detail }) => {
         layout.dataset.currentTab = detail.value;
@@ -1530,19 +1556,6 @@ document.addEventListener('DOMContentLoaded', function() {
         event.preventDefault();
     });
 
-    // replaceState avoids polluting the back-stack that "Back to Dashboard" walks with history.back().
-    const settingsNav = document.querySelector('.settings-nav');
-    if (settingsNav) {
-        settingsNav.addEventListener('click', function(e) {
-            const link = e.target.closest('a[href*="#"]');
-            if (!link || link.pathname !== window.location.pathname) return;
-            const target = document.getElementById(link.hash.slice(1));
-            if (!target) return;
-            e.preventDefault();
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            history.replaceState(null, '', link.hash);
-        });
-    }
     const initialLastUpdated = document.querySelector('.last-updated[data-updated]');
     if (initialLastUpdated) syncClockOffset(initialLastUpdated);
     formatLastUpdated();

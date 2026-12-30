@@ -10,19 +10,21 @@
           class="preferences-form">
         {% csrf_token %}
 
-        <div class="form-group">
-            <label>Auto-refresh tabs</label>
+        <fieldset class="auto-refresh-tabs">
+            <legend>Auto-refresh tabs</legend>
             <p class="form-help">Select which tabs should automatically refresh, and how often.</p>
             <div class="checkbox-group">
                 {% for row in auto_refresh_rows %}
                 {% include 'dashboard/partials/_auto_refresh_row.html' with row=row %}
                 {% endfor %}
             </div>
-        </div>
+        </fieldset>
 
-        <div class="form-group">
-            <label for="pr_list_page_size">List page size</label>
-            <p class="form-help">Number of pull requests or issues to show per page.</p>
+        <div class="settings-row">
+            <div>
+                <label for="pr_list_page_size">List page size</label>
+                <p class="form-help">Number of pull requests or issues to show per page.</p>
+            </div>
             <select name="pr_list_page_size" id="pr_list_page_size" class="filter-select">
                 <option value="25" {% if prefs.pr_list_page_size == 25 %}selected{% endif %}>25</option>
                 <option value="50" {% if prefs.pr_list_page_size == 50 %}selected{% endif %}>50</option>

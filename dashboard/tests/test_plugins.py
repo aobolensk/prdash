@@ -685,8 +685,14 @@ class ReferencePluginIntegrationTests(TestCase):
         settings_response = self.client.get(reverse('dashboard:settings'))
         subpage_response = self.client.get(subpage_url)
 
+        for response in (settings_response, subpage_response):
+            self.assertContains(response, 'id="dashboard-layout"')
+            self.assertContains(response, 'aria-controls="dashboard-sidebar"')
+            self.assertContains(response, 'id="dashboard-sidebar"')
+            self.assertContains(response, 'aria-label="Settings"')
         self.assertContains(settings_response, f'href="{subpage_url}"')
         self.assertNotContains(settings_response, 'Save Export Links Settings')
+        self.assertContains(subpage_response, 'aria-current="page"><span class="sidebar-label">Export Links</span></a>')
         self.assertContains(subpage_response, 'Save Export Links Settings')
         self.assertContains(subpage_response, f'href="{reverse("dashboard:settings")}#settings-plugins"')
 

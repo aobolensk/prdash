@@ -1126,7 +1126,8 @@ body:has(.dashboard-layout) {
 }
 
 /* PR and issue lists */
-.pr-list {
+.pr-list,
+.settings-section {
     border: 1px solid var(--color-border);
     border-radius: var(--radius-medium);
     background: var(--color-bg-secondary);
@@ -2218,75 +2219,78 @@ mark.pr-hl-typo {
 }
 
 /* Settings page */
-.settings-layout {
-    display: grid;
-    grid-template-columns: 220px minmax(0, 1fr);
-    gap: 24px;
-    padding: 24px;
-    max-width: 1600px;
-    margin: 0 auto;
-}
-
 .settings-nav {
     position: sticky;
     top: 24px;
-    align-self: start;
-    background-color: var(--color-bg-secondary);
-    border: 1px solid var(--color-border);
-    border-radius: 8px;
-    padding: 16px;
+}
+
+.sidebar-collapsed .settings-nav-subsection {
+    display: none;
 }
 
 .settings-nav-subsection .sidebar-link-sub {
-    display: block;
     font-size: 13px;
-    padding: 6px 12px 6px 24px;
+    padding: 6px 10px 6px 38px;
 }
 
 .settings-container {
-    background-color: var(--color-bg);
-    border: 1px solid var(--color-border);
-    border-radius: 8px;
-    padding: 24px;
+    max-width: 1008px;
 }
 
-.settings-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 24px;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--color-border);
+.settings-container .content-header {
+    flex-wrap: wrap;
 }
 
-.settings-header h1 {
-    margin: 0;
-    font-size: 24px;
-}
-
-.settings-section {
-    margin-bottom: 32px;
-}
-
-.settings-section {
-    scroll-margin-top: 24px;
-}
-
-.plugin-settings-link {
-    display: inline-block;
-    margin-top: 4px;
+.settings-container .btn {
+    min-height: 32px;
+    padding: 6px 12px;
     font-size: 13px;
 }
 
-.settings-section h2 {
-    margin: 0 0 8px 0;
-    font-size: 18px;
+.settings-section {
+    padding: 16px 20px;
+    overflow-wrap: anywhere;
+    scroll-margin-top: var(--dashboard-padding);
 }
 
-.settings-section input:not([type="checkbox"]),
-.settings-section select,
-.settings-section textarea {
-    max-width: 640px;
+.settings-section + .settings-section {
+    margin-top: 16px;
+}
+
+.settings-section h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.25px;
+}
+
+.settings-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 16px;
+}
+
+.settings-section :where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+    max-width: min(100%, 640px);
+    min-height: 32px;
+    background: var(--color-bg);
+    color: var(--color-text);
+    border: 1px solid var(--color-border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+}
+
+.preferences-form .form-group > :is(.input, .filter-select) {
+    display: block;
+    margin-top: 6px;
+}
+
+.preferences-form .form-group > :is(textarea, input.filter-select:not([type="number"])) {
+    width: 100%;
+    cursor: text;
 }
 
 .settings-section input[type="date"] {
@@ -2299,104 +2303,64 @@ mark.pr-hl-typo {
     max-width: 100%;
 }
 
-.settings-description {
+.settings-description,
+.form-help {
+    margin: 2px 0 0;
+    font-size: 13px;
     color: var(--color-text-secondary);
-    margin: 0 0 16px 0;
 }
 
-.settings-description code {
+.settings-description code,
+.token-info code {
     background-color: var(--color-bg-tertiary);
     padding: 2px 6px;
     border-radius: 4px;
     font-size: 12px;
 }
 
-.settings-optional {
-    font-size: 14px;
-    font-weight: normal;
-    color: var(--color-text-muted);
-}
-
-/* Token info section (extends .settings-help) */
-.token-info h3 {
-    font-size: 14px;
-    font-weight: 600;
-    margin: 0 0 8px 0;
-    color: var(--color-text);
-}
-
-.token-info h3:not(:first-child) {
-    margin-top: 16px;
-    padding-top: 16px;
-    border-top: 1px solid var(--color-border-light);
+.settings-optional,
+.token-recommended,
+.token-alternative {
+    display: inline-block;
+    vertical-align: middle;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: normal;
+    color: var(--color-text-secondary);
+    background-color: var(--color-bg-tertiary);
+    padding: 1px 7px;
+    border-radius: 6px;
+    margin-left: 4px;
 }
 
 .token-recommended {
-    font-size: 11px;
-    font-weight: 500;
     color: var(--color-success);
-    background-color: rgba(26, 127, 55, 0.1);
-    padding: 2px 8px;
-    border-radius: 10px;
-    margin-left: 8px;
+    background-color: var(--color-success-soft);
 }
 
-[data-theme="dark"] .token-recommended {
-    background-color: rgba(63, 185, 80, 0.15);
-}
-
-.token-alternative {
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    background-color: var(--color-bg-tertiary);
-    padding: 2px 8px;
-    border-radius: 10px;
-    margin-left: 8px;
-}
-
-.token-info p {
-    margin: 0 0 8px 0;
-    line-height: 1.5;
-}
-
-.token-permissions {
-    margin: 8px 0 0 0;
-    padding-left: 20px;
-}
-
-.token-permissions li {
-    margin-bottom: 4px;
-    line-height: 1.4;
-}
-
-.token-permissions strong {
-    color: var(--color-text);
-}
-
-.settings-help {
-    background-color: var(--color-bg-secondary);
-    border: 1px solid var(--color-border);
-    border-radius: 6px;
-    padding: 16px;
-    margin-bottom: 20px;
+.token-info {
+    margin-top: 12px;
     font-size: 13px;
 }
 
-.settings-help ol {
-    margin: 8px 0 0 0;
+.token-info summary {
+    color: var(--color-link);
+    cursor: pointer;
+    width: fit-content;
+}
+
+.token-info h3 {
+    font-size: 14px;
+    margin: 12px 0 4px;
+}
+
+.token-info p {
+    margin: 0;
+}
+
+.token-permissions {
+    margin: 6px 0 0;
     padding-left: 20px;
-}
-
-.settings-help li {
-    margin-bottom: 4px;
-}
-
-.settings-help code {
-    background-color: var(--color-bg-tertiary);
-    padding: 2px 6px;
-    border-radius: 4px;
-    font-size: 12px;
 }
 
 /* PAT form styles */
@@ -2409,7 +2373,7 @@ mark.pr-hl-typo {
     align-items: center;
     gap: 12px;
     padding: 12px 16px;
-    background-color: var(--color-bg-secondary);
+    background-color: var(--color-bg);
     border: 1px solid var(--color-border);
     border-radius: 6px;
     margin-bottom: 12px;
@@ -2427,7 +2391,7 @@ mark.pr-hl-typo {
 }
 
 .pat-date {
-    color: var(--color-text-muted);
+    color: var(--color-text-secondary);
     font-size: 12px;
     margin-left: auto;
 }
@@ -2456,8 +2420,8 @@ mark.pr-hl-typo {
 
 .pat-save-form .form-group {
     flex: 1;
+    min-width: 0;
     max-width: 640px;
-    margin: 0;
 }
 
 .pat-input {
@@ -2618,9 +2582,8 @@ mark.pr-hl-typo {
         max-width: none;
     }
 
-    .settings-layout {
-        grid-template-columns: 1fr;
-        padding: 16px;
+    .settings-section {
+        padding: 12px;
     }
 
     .settings-nav {
@@ -2629,6 +2592,11 @@ mark.pr-hl-typo {
 
     .pat-save-form {
         flex-direction: column;
+        gap: 8px;
+    }
+
+    .pat-save-form .form-group {
+        width: 100%;
     }
 
     .pat-current {
@@ -2707,6 +2675,7 @@ mark.pr-hl-typo {
         white-space: nowrap;
     }
 
+    .interval-subfield label,
     .last-updated,
     #pr-search-toggle span {
         display: none;
@@ -2759,8 +2728,9 @@ mark.pr-hl-typo {
 }
 
 @media (max-width: 375px) {
-    .header:has(#sidebar-toggle) .logo-mark {
-        display: none;
+    .header:has(#sidebar-toggle) .logo {
+        font-size: 0;
+        gap: 0;
     }
 }
 
@@ -2779,10 +2749,38 @@ mark.pr-hl-typo {
     align-self: flex-start;
 }
 
-.checkbox-group {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+.settings-row label[for="pr_list_page_size"],
+.preferences-form .form-group > label,
+.auto-refresh-tabs legend {
+    font-weight: 500;
+}
+
+.auto-refresh-tabs {
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    border: 0;
+}
+
+.auto-refresh-tabs legend {
+    padding: 0;
+}
+
+.auto-refresh-tabs .checkbox-group {
+    margin-top: 10px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-small);
+    background: var(--color-bg);
+}
+
+.auto-refresh-tabs .settings-row {
+    min-height: 42px;
+    padding: 5px 12px;
+}
+
+.auto-refresh-tabs .settings-row + .settings-row,
+.plugin-settings-form .form-group {
+    border-top: 1px solid var(--color-border);
 }
 
 .checkbox-label {
@@ -2794,20 +2792,33 @@ mark.pr-hl-typo {
 }
 
 .checkbox-label input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    margin: 0;
     accent-color: var(--color-primary);
 }
 
-.form-help {
+.checkbox-label + .form-help {
+    padding-left: 24px;
+}
+
+.plugin-settings-form .form-group {
+    padding: 12px 0;
+}
+
+.plugin-settings-form .form-group:last-child {
+    padding-bottom: 0;
+}
+
+.plugin-settings-link {
+    display: inline-block;
+    margin: 4px 0 0 24px;
     font-size: 13px;
-    color: var(--color-text-secondary);
-    margin: 0;
-    padding-left: 26px;
 }
 
 .plugin-permissions {
-    margin: 4px 0 0 26px;
+    margin: 6px 0 0 24px;
     font-size: 13px;
     color: var(--color-text-secondary);
 }
@@ -2819,16 +2830,12 @@ mark.pr-hl-typo {
     padding: 3px 10px;
     border: 1px solid var(--color-warning);
     border-radius: 12px;
-    background-color: rgba(154, 103, 0, 0.1);
+    background-color: var(--color-warning-soft);
     color: var(--color-warning);
     font-weight: 500;
     cursor: pointer;
     list-style: none;
     user-select: none;
-}
-
-[data-theme="dark"] .plugin-permissions summary {
-    background-color: rgba(210, 153, 34, 0.1);
 }
 
 [data-theme="dark"] .plugin-permissions summary:hover {
@@ -2878,6 +2885,7 @@ mark.pr-hl-typo {
 
 .plugin-permissions-body li {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
 }
@@ -2901,7 +2909,7 @@ mark.pr-hl-typo {
     align-items: baseline;
     flex-wrap: wrap;
     gap: 6px 8px;
-    margin: 8px 0 0 26px;
+    margin: 8px 0 0 24px;
     padding: 8px 10px;
     border: 1px solid var(--color-danger);
     border-left-width: 3px;
@@ -2941,8 +2949,7 @@ mark.pr-hl-typo {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding-left: 26px;
-    margin: -2px 0 6px;
+    margin-left: auto;
 }
 
 .interval-subfield[hidden] {
@@ -2952,10 +2959,6 @@ mark.pr-hl-typo {
 .interval-subfield label {
     font-size: 13px;
     color: var(--color-text-secondary);
-}
-
-.select-input {
-    max-width: 200px;
 }
 
 .app-tooltip {

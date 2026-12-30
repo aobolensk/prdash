@@ -2,24 +2,39 @@
 
 {% block title %}Settings - PR Dashboard{% endblock %}
 
-{% block content %}
-<div class="settings-layout">
-    {% include 'dashboard/partials/_settings_nav.html' %}
+{% block header_left %}{% include 'dashboard/partials/_sidebar_toggle.html' %}{% endblock %}
 
-    <div class="settings-container">
-        <div class="settings-header">
+{% block content %}
+<div class="dashboard-layout" id="dashboard-layout">
+    <aside class="sidebar" id="dashboard-sidebar">
+        {% include 'dashboard/partials/_settings_nav.html' %}
+    </aside>
+
+    <section class="main-content settings-container">
+        <div class="content-header">
+            {% if plugin %}
+            <h1>{{ plugin.name }}</h1>
+            <a href="{% url 'dashboard:settings' %}#settings-plugins" class="btn btn-secondary" id="back-to-settings-link">Back to Settings</a>
+            {% else %}
             <h1>Settings</h1>
             <a href="{% url 'dashboard:pr_list' %}" class="btn btn-secondary" id="back-to-dashboard-link">Back to Dashboard</a>
+            {% endif %}
         </div>
 
-        <div class="settings-section" id="settings-pat">
-            <h2>Personal Access Token <span class="settings-optional">(optional)</span></h2>
+        {% block settings_sections %}
+        <section class="settings-section" id="settings-pat">
+            <h2>Personal Access Token <span class="settings-optional">Optional</span></h2>
             <p class="settings-description">
                 Only needed for enterprise repos requiring SSO or additional permissions.
             </p>
 
-            <div class="settings-help token-info">
-                <h3>Fine-grained token <span class="token-recommended">(recommended)</span></h3>
+            <div id="pat-form-container">
+                {% include 'dashboard/partials/_pat_form.html' %}
+            </div>
+
+            <details class="token-info">
+                <summary>Token setup and permissions</summary>
+                <h3>Fine-grained token <span class="token-recommended">Recommended</span></h3>
                 <p>
                     <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a> with these permissions:
                 </p>
@@ -32,44 +47,32 @@
                     <li><strong>Metadata:</strong> Read-only (required)</li>
                 </ul>
 
-                <h3>Classic token <span class="token-alternative">(alternative)</span></h3>
+                <h3>Classic token <span class="token-alternative">Alternative</span></h3>
                 <p>
                     <a href="https://github.com/settings/tokens/new" target="_blank" rel="noopener">Create a classic PAT</a> with <code>repo</code> scope. Enable SSO authorization if needed for your org.
                 </p>
-            </div>
+            </details>
+        </section>
 
-            <div id="pat-form-container">
-                {% include 'dashboard/partials/_pat_form.html' %}
-            </div>
-        </div>
-
-        <div class="settings-section" id="settings-preferences">
+        <section class="settings-section" id="settings-preferences">
             <h2>Dashboard Preferences</h2>
-            <p class="settings-description">
-                Configure how the dashboard behaves.
-            </p>
-
             <div id="preferences-form-container">
                 {% include 'dashboard/partials/_preferences_form.html' %}
             </div>
-        </div>
+        </section>
 
-        <div class="settings-section" id="settings-appearance">
-            <h2>Appearance</h2>
-            <p class="settings-description">
-                Customize how the dashboard looks in this browser.
-            </p>
-
-            <div class="form-group">
-                <label for="theme-select">Color theme</label>
-                <select id="theme-select" class="filter-select">
-                    <option value="light">Light</option>
-                    <option value="dark">Dark</option>
-                </select>
+        <section class="settings-section settings-row" id="settings-appearance">
+            <div>
+                <h2>Appearance</h2>
+                <label for="theme-select" class="form-help">Color theme for this browser</label>
             </div>
-        </div>
+            <select id="theme-select" class="filter-select">
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+            </select>
+        </section>
 
-        <div class="settings-section" id="settings-plugins">
+        <section class="settings-section" id="settings-plugins">
             <h2>Plugins</h2>
             <p class="settings-description">
                 Discovered plugins stay inactive until you enable them.
@@ -78,7 +81,8 @@
             <div id="plugin-settings-container">
                 {% include 'dashboard/partials/_plugin_settings.html' %}
             </div>
-        </div>
-    </div>
+        </section>
+        {% endblock %}
+    </section>
 </div>
 {% endblock %}

@@ -1,9 +1,34 @@
-<nav class="settings-nav">
-    <div class="sidebar-title">Categories</div>
+<nav class="settings-nav" aria-label="Settings">
+    <h2 class="sidebar-title">Settings</h2>
     {% url 'dashboard:settings' as settings_url %}
-    <a href="{{ settings_url }}#settings-pat" class="sidebar-link">Personal Access Token</a>
-    <a href="{{ settings_url }}#settings-preferences" class="sidebar-link">Dashboard Preferences</a>
-    <a href="{{ settings_url }}#settings-appearance" class="sidebar-link">Appearance</a>
-    <a href="{{ settings_url }}#settings-plugins" class="sidebar-link">Plugins</a>
+    <a href="{{ settings_url }}#settings-pat" class="sidebar-link" aria-label="Personal Access Token">
+        <svg class="sidebar-icon" aria-hidden="true" width="17" height="17" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="7" cy="17" r="5"/><path d="M10.5 13.5 22 2m-5 5 3 3m-6 0 2 2"/>
+        </svg>
+        <span class="sidebar-label">Personal Access Token</span>
+    </a>
+    <a href="{{ settings_url }}#settings-preferences" class="sidebar-link" aria-label="Preferences">
+        <svg class="sidebar-icon" aria-hidden="true" width="17" height="17" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h4m4 0h10M3 18h10m4 0h4"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="18" r="2"/>
+        </svg>
+        <span class="sidebar-label">Preferences</span>
+    </a>
+    <a href="{{ settings_url }}#settings-appearance" class="sidebar-link" aria-label="Appearance">
+        <svg class="sidebar-icon" aria-hidden="true" width="17" height="17" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/>
+        </svg>
+        <span class="sidebar-label">Appearance</span>
+    </a>
+    <a href="{{ settings_url }}#settings-plugins" class="sidebar-link" aria-label="Plugins">
+        <svg class="sidebar-icon" aria-hidden="true" width="17" height="17" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+        </svg>
+        <span class="sidebar-label">Plugins</span>
+    </a>
     {% include 'dashboard/partials/_settings_nav_plugins.html' %}
 </nav>
