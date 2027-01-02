@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from django.template import Context, Template
 from django.test import SimpleTestCase
 
-from dashboard.github_client import CIStatus, LinkedIssue, PullRequestInfo, ReviewStatus
+from dashboard.client import CIStatus, LinkedIssue, PullRequestInfo, ReviewStatus
 from prdash import pr_search
 
 

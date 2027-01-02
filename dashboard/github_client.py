@@ -4,16 +4,19 @@ import logging
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 from urllib.parse import quote
 
 from allauth.socialaccount.models import SocialAccount
 from django.core.cache import cache
 
 from prdash import pr_search
+from .client import (
+    CIStatus, Client, IssueInfo, LinkedIssue, Progress, PullRequestDependency, PullRequestInfo, PullRequestStack,
+    Repositories, ReviewStatus, StackLayer, StatsClient,
+)
 from .github_transport import (
     GRAPHQL_RETRY_ATTEMPTS, TRANSIENT_STATUS_CODES, GitHubError, GitHubTransport, RateLimited, TransientError,
 )
@@ -290,153 +293,86 @@ PR_ACTIVITY_FIELDS = '''
 '''
 
 
-@dataclass(slots=True)
-class CIStatus:
-    """Represents the CI status of a pull request."""
-    state: str  # 'success', 'pending', 'failure', 'error', or 'unknown'
-    passed_count: int = 0
-    total_count: int = 0
-    pending_approval: bool = False
-    checks_hidden: bool = False
-    failed_workflow_run_ids: tuple[int, ...] = ()
+def resolve_github_token(user) -> Optional[str]:
+    """Get the GitHub token for the user.
+
+    Prefers Personal Access Token (PAT) if available, falls back to OAuth token.
+    PAT is useful for accessing enterprise repos that require SSO authorization.
+    """
+    from allauth.socialaccount.models import SocialToken
+    from .models import PersonalAccessToken
+
+    if user is None:
+        return None
+    pat = PersonalAccessToken.objects.filter(user=user).values_list('token', flat=True).first()
+    if pat:
+        return pat
+
+    social_token = SocialToken.objects.filter(
+        account__user=user,
+        account__provider=GITHUB_PROVIDER
+    ).first()
+    if social_token:
+        return social_token.token
+    return None
 
 
-@dataclass(slots=True)
-class ReviewStatus:
-    """Represents the review status of a pull request."""
-    state: str  # 'approved', 'changes_requested', 'not_reviewed'
-    approval_count: int = 0
-    comment_count: int = 0
-    review_decision: Optional[str] = None  # 'APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED', or None
-    approvers: list[str] = field(default_factory=list)
-    review_states: dict[str, str] = field(default_factory=dict)  # username -> latest review state
-    last_reviewed_at: dict[str, datetime] = field(default_factory=dict)  # username -> latest review of any state
+def parse_pull_request_dependencies(
+    body: Optional[str], owner: str, name: str,
+) -> list[PullRequestDependency]:
+    """Find PR references that follow dependency wording in the same sentence."""
+    if not body:
+        return []
 
+    body = MARKDOWN_PULL_REQUEST_LINK_RE.sub(r'\1', body)
+    dependencies = []
+    seen = set()
 
-@dataclass(slots=True)
-class LinkedIssue:
-    """Represents a linked issue."""
-    number: int
-    url: str
+    def add_reference(reference):
+        target = _reference_target(reference, owner, name)
+        if not target:
+            return
+        ref_owner, ref_name, number = target
+        if ref_owner.casefold() == owner.casefold() and ref_name.casefold() == name.casefold():
+            ref_owner, ref_name = owner, name
+        key = (ref_owner.casefold(), ref_name.casefold(), number)
+        if key in seen:
+            return
 
-    @property
-    def repo_full_name(self) -> str:
-        return '/'.join(self.url.split('/')[3:5])
+        seen.add(key)
+        dependencies.append(PullRequestDependency(
+            number=number,
+            url=f'https://github.com/{ref_owner}/{ref_name}/pull/{number}',
+            repo_owner=ref_owner,
+            repo_name=ref_name,
+        ))
 
-    @property
-    def key(self) -> tuple[str, str, int]:
-        repo_owner, repo_name = self.url.split('/')[3:5]
-        return repo_owner.casefold(), repo_name.casefold(), self.number
+    for line in body.splitlines():
+        for sentence in re.split(r'(?<=[.!?;])\s+', line):
+            dependency_phrases = list(DEPENDENCY_PHRASE_RE.finditer(sentence))
+            for phrase in dependency_phrases:
+                reference = PULL_REQUEST_REFERENCE_RE.search(sentence, phrase.end())
+                if not reference or ';' in sentence[phrase.end():reference.start()]:
+                    continue
+                add_reference(reference)
+                cursor = reference.end()
+                while True:
+                    separator = re.match(
+                        r'\s*(?:,|\b(?:and|or)\b)\s*'
+                        r'(?:(?:another|the)\s+)?(?:(?:pull\s+request|pr)\s+)?',
+                        sentence[cursor:],
+                        re.IGNORECASE,
+                    )
+                    if not separator:
+                        break
+                    next_start = cursor + separator.end()
+                    next_reference = PULL_REQUEST_REFERENCE_RE.match(sentence, next_start)
+                    if not next_reference:
+                        break
+                    add_reference(next_reference)
+                    cursor = next_reference.end()
 
-
-@dataclass(slots=True)
-class PullRequestDependency:
-    """Represents a pull request referenced as a dependency."""
-    number: int
-    url: str
-    repo_owner: str
-    repo_name: str
-    status: str = 'unknown'
-
-    @property
-    def repo_full_name(self) -> str:
-        return f"{self.repo_owner}/{self.repo_name}"
-
-    @property
-    def key(self) -> tuple[str, str, int]:
-        return self.repo_owner.casefold(), self.repo_name.casefold(), self.number
-
-
-@dataclass(slots=True)
-class StackLayer:
-    """One pull request of a GitHub stack, position 1 is closest to the base branch."""
-    position: int
-    number: int
-    url: str
-    title: str = ''
-    status: str = 'open'  # 'open', 'draft', 'merged', or 'closed'
-
-
-@dataclass(slots=True)
-class PullRequestStack:
-    """The GitHub stack a pull request belongs to and its position in it."""
-    number: int
-    size: int
-    position: int
-    base_ref: str
-    layers: list[StackLayer] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class IssueInfo:
-    """Represents a GitHub issue assigned to the current user."""
-    number: int
-    title: str
-    url: str
-    repo_owner: str
-    repo_name: str
-    author: str
-    author_avatar: str
-    state: str
-    created_at: datetime
-    updated_at: datetime
-    labels: list[dict] = field(default_factory=list)
-    assignees: list[str] = field(default_factory=list)
-    comment_count: int = 0
-    milestone: str = ''
-    closed_at: Optional[datetime] = None
-
-    @property
-    def repo_full_name(self) -> str:
-        return f"{self.repo_owner}/{self.repo_name}"
-
-
-@dataclass(slots=True)
-class PullRequestInfo:
-    """Represents a pull request with relevant information."""
-    number: int
-    title: str
-    url: str
-    repo_owner: str
-    repo_name: str
-    author: str
-    author_avatar: str
-    created_at: datetime
-    updated_at: datetime
-    labels: list[dict]
-    ci_status: CIStatus
-    review_status: ReviewStatus
-    draft: bool
-    additions: int
-    deletions: int
-    branch_name: str = ""
-    head_repo_owner: str = ""
-    head_repo_name: str = ""
-    mergeable: Optional[str] = None
-    can_update_branch: bool = False
-    merged_at: Optional[datetime] = None
-    auto_merge_enabled: bool = False
-    auto_merge_enabled_by: Optional[str] = None
-    is_queued: bool = False
-    linked_issues: list[LinkedIssue] = None
-    mentioned_issues: list[LinkedIssue] = None
-    dependencies: list[PullRequestDependency] = None
-    stack: Optional[PullRequestStack] = None
-    last_commit_at: Optional[datetime] = None
-    # plugin_id -> JSON data from the pr_list.process hook of that plugin
-    plugin_annotations: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self):
-        if self.linked_issues is None:
-            self.linked_issues = []
-        if self.mentioned_issues is None:
-            self.mentioned_issues = []
-        if self.dependencies is None:
-            self.dependencies = []
-
-    @property
-    def repo_full_name(self) -> str:
-        return f"{self.repo_owner}/{self.repo_name}"
+    return dependencies
 
 
 def without_stack_layers(
@@ -447,7 +383,7 @@ def without_stack_layers(
     return [dependency for dependency in dependencies if dependency.key not in layer_keys]
 
 
-class GitHubClient:
+class GitHubClient(Client, StatsClient):
     """Client for interacting with the GitHub API."""
 
     @staticmethod
@@ -510,7 +446,7 @@ class GitHubClient:
 
     @cached_property
     def _api(self) -> GitHubTransport | None:
-        token = self._get_token()
+        token = resolve_github_token(self.user)
         return GitHubTransport(token) if token else None
 
     def _fetch_concurrently(self, jobs, fetch):
@@ -525,29 +461,6 @@ class GitHubClient:
             futures = {executor.submit(fetch, job): job for job in jobs}
             for future in as_completed(futures):
                 yield futures[future], future.result()
-
-    def _get_token(self) -> Optional[str]:
-        """Get the GitHub token for the user.
-
-        Prefers Personal Access Token (PAT) if available, falls back to OAuth token.
-        PAT is useful for accessing enterprise repos that require SSO authorization.
-        """
-        from allauth.socialaccount.models import SocialToken
-        from .models import PersonalAccessToken
-
-        if self.user is None:
-            return None
-        pat = PersonalAccessToken.objects.filter(user=self.user).values_list('token', flat=True).first()
-        if pat:
-            return pat
-
-        social_token = SocialToken.objects.filter(
-            account__user=self.user,
-            account__provider=GITHUB_PROVIDER
-        ).first()
-        if social_token:
-            return social_token.token
-        return None
 
     def _add_grouped_message(
         self, collection: dict, msg_type: str, repo_name: str, detail: str
@@ -728,15 +641,6 @@ class GitHubClient:
             if payload is not None:
                 yield batch, payload['data']
 
-    def get_notification_triggers(self) -> dict:
-        """Get HX-Trigger dict for errors and warnings."""
-        triggers = {}
-        if errors := self.errors:
-            triggers['showErrors'] = errors
-        if warnings := self.warnings:
-            triggers['showWarnings'] = warnings
-        return triggers
-
     def get_pr_suggestions(self, enabled_repos: list[str]) -> list[dict]:
         if not enabled_repos or not self._api:
             return []
@@ -766,7 +670,7 @@ class GitHubClient:
 
     def _fetch_multi_repo_prs(
         self, pr_data: dict[tuple[str, str], list[int]],
-        progress: Optional[Callable[[str, int, int], None]] = None,
+        progress: Progress | None = None,
     ) -> list[PullRequestInfo]:
         """Fetch PRs from multiple repos in a single GraphQL query.
 
@@ -829,64 +733,6 @@ class GitHubClient:
             elif node.get('author'):
                 self._add_warning('GitHub returned incomplete PR details', f'{owner}/{name}')
         return result
-
-    @staticmethod
-    def _parse_pull_request_dependencies(
-        body: Optional[str], owner: str, name: str,
-    ) -> list[PullRequestDependency]:
-        """Find PR references that follow dependency wording in the same sentence."""
-        if not body:
-            return []
-
-        body = MARKDOWN_PULL_REQUEST_LINK_RE.sub(r'\1', body)
-        dependencies = []
-        seen = set()
-
-        def add_reference(reference):
-            target = _reference_target(reference, owner, name)
-            if not target:
-                return
-            ref_owner, ref_name, number = target
-            if ref_owner.casefold() == owner.casefold() and ref_name.casefold() == name.casefold():
-                ref_owner, ref_name = owner, name
-            key = (ref_owner.casefold(), ref_name.casefold(), number)
-            if key in seen:
-                return
-
-            seen.add(key)
-            dependencies.append(PullRequestDependency(
-                number=number,
-                url=f'https://github.com/{ref_owner}/{ref_name}/pull/{number}',
-                repo_owner=ref_owner,
-                repo_name=ref_name,
-            ))
-
-        for line in body.splitlines():
-            for sentence in re.split(r'(?<=[.!?;])\s+', line):
-                dependency_phrases = list(DEPENDENCY_PHRASE_RE.finditer(sentence))
-                for phrase in dependency_phrases:
-                    reference = PULL_REQUEST_REFERENCE_RE.search(sentence, phrase.end())
-                    if not reference or ';' in sentence[phrase.end():reference.start()]:
-                        continue
-                    add_reference(reference)
-                    cursor = reference.end()
-                    while True:
-                        separator = re.match(
-                            r'\s*(?:,|\b(?:and|or)\b)\s*'
-                            r'(?:(?:another|the)\s+)?(?:(?:pull\s+request|pr)\s+)?',
-                            sentence[cursor:],
-                            re.IGNORECASE,
-                        )
-                        if not separator:
-                            break
-                        next_start = cursor + separator.end()
-                        next_reference = PULL_REQUEST_REFERENCE_RE.match(sentence, next_start)
-                        if not next_reference:
-                            break
-                        add_reference(next_reference)
-                        cursor = next_reference.end()
-
-        return dependencies
 
     @staticmethod
     def _parse_mentioned_issues(
@@ -1391,7 +1237,7 @@ class GitHubClient:
             ]
             mentioned_issues = self._parse_mentioned_issues(pr_data.get('body'), owner, name, linked_issues)
             stack = self._parse_pull_request_stack(pr_data)
-            dependencies = self._parse_pull_request_dependencies(
+            dependencies = parse_pull_request_dependencies(
                 pr_data.get('body'), owner, name,
             )
             if stack:
@@ -1772,7 +1618,7 @@ class GitHubClient:
         return issues
 
     def get_assigned_issues(
-        self, repos: list[tuple[str, str]], state: str = 'open'
+        self, repos: Repositories, state: str = 'open'
     ) -> list[IssueInfo]:
         """Get assigned issues in the requested state across tracked repositories."""
         if state not in {'open', 'closed'}:
@@ -1794,44 +1640,34 @@ class GitHubClient:
         issues.sort(key=lambda issue: (issue.updated_at, issue.number), reverse=True)
         return issues
 
-    def _resolve_author(self, author: Optional[str]) -> Optional[str]:
-        """Default to the authenticated user when no explicit author is given."""
-        if author is not None:
-            return author
-        return self.get_username()
-
-    def _consolidated_search_and_fetch(
-        self, repos: list[tuple[str, str]], query: str, sort_key, limit: Optional[int] = None
+    def _authored_prs(
+        self, repos: Repositories, author: str | None, state: str, limit: int | None = None,
     ) -> list[PullRequestInfo]:
-        """Shared tail for get_all_X: consolidated search, multi-repo fetch, and sort."""
-        pr_data = self._search_prs_consolidated(query, repos, limit)
-        all_prs = self._fetch_multi_repo_prs(pr_data)
-        all_prs.sort(key=sort_key, reverse=True)
-        return all_prs
-
-    def get_user_prs_for_repo(self, owner: str, name: str, author: Optional[str] = None) -> list[PullRequestInfo]:
-        return self.get_all_user_prs([(owner, name)], author=author)
-
-    def get_all_user_prs(self, repos: list[tuple[str, str]], author: Optional[str] = None) -> list[PullRequestInfo]:
-        """Get all open PRs authored by the specified user (or current user) across multiple repositories.
-
-        Uses a single consolidated search query instead of one per repo to reduce API calls.
-        """
         if not repos:
             return []
-
-        author = self._resolve_author(author)
+        if author is None:
+            author = self.get_username()
         if not author:
             return []
 
-        # Single search for ALL open PRs by this author (1 API call instead of N)
-        query = f"is:pr is:open author:{author}"
-        return self._consolidated_search_and_fetch(repos, query, lambda pr: (pr.updated_at, pr.number))
+        query = f'is:pr is:{state} author:{author}'
+        pr_data = self._search_prs_consolidated(query, repos, limit)
+        return self._fetch_multi_repo_prs(pr_data)
+
+    def get_all_user_prs(self, repos: Repositories, author: str | None = None) -> list[PullRequestInfo]:
+        prs = self._authored_prs(repos, author, 'open')
+        prs.sort(key=lambda pr: (pr.updated_at, pr.number), reverse=True)
+        return prs
+
+    def get_all_merged_prs(self, repos: Repositories, author: str | None = None) -> list[PullRequestInfo]:
+        prs = self._authored_prs(repos, author, 'merged', limit=MERGED_PR_LIMIT)
+        prs.sort(key=lambda pr: (pr.merged_at or pr.updated_at, pr.number), reverse=True)
+        return prs
 
     def get_all_open_prs(
-        self, repos: list[tuple[str, str]], exclude_author: Optional[str] = None,
+        self, repos: Repositories, exclude_author: Optional[str] = None,
         updated_since: Optional[str] = None, search: Optional[dict] = None,
-        progress: Optional[Callable[[str, int, int], None]] = None,
+        progress: Progress | None = None,
     ) -> list[PullRequestInfo]:
         """Get open PRs from every author across multiple repositories.
 
@@ -1881,7 +1717,7 @@ class GitHubClient:
         return all_prs
 
     def _search_prs_consolidated(
-        self, query: str, repos: list[tuple[str, str]], limit: int | None = None
+        self, query: str, repos: Repositories, limit: int | None = None
     ) -> dict[tuple[str, str], list[int]]:
         """Search across tracked repositories, falling back to local filtering for rejected scopes."""
         qualifiers = ' '.join(f'repo:{owner}/{name}' for owner, name in repos)
@@ -1916,51 +1752,11 @@ class GitHubClient:
                 result.setdefault(key, set()).update(pr_numbers)
         return {key: list(pr_numbers) for key, pr_numbers in result.items()}
 
-    def get_merged_prs_for_repo(self, owner: str, name: str, author: Optional[str] = None) -> list[PullRequestInfo]:
-        return self.get_all_merged_prs([(owner, name)], author=author)
-
-    def get_all_merged_prs(self, repos: list[tuple[str, str]], author: Optional[str] = None) -> list[PullRequestInfo]:
-        """Get all recently merged PRs authored by the specified user (or current user) across multiple repositories.
-
-        Uses a single consolidated search query instead of one per repo to reduce API calls.
-        """
-        if not repos:
-            return []
-
-        author = self._resolve_author(author)
-        if not author:
-            return []
-
-        query = f"is:pr is:merged author:{author}"
-        return self._consolidated_search_and_fetch(
-            repos, query, lambda pr: (pr.merged_at or pr.updated_at, pr.number),
-            limit=MERGED_PR_LIMIT,
-        )
-
-    def get_review_requests_for_repo(
-        self, owner: str, name: str, approved_by_me: bool = False,
-        reviewed_by_me: bool = False, include_all: bool = False,
-        author: Optional[str] = None
-    ) -> list[PullRequestInfo]:
-        return self.get_all_review_requests(
-            [(owner, name)], approved_by_me=approved_by_me, reviewed_by_me=reviewed_by_me,
-            include_all=include_all, author=author,
-        )
-
     def get_all_review_requests(
-        self, repos: list[tuple[str, str]], approved_by_me: bool = False,
+        self, repos: Repositories, approved_by_me: bool = False,
         reviewed_by_me: bool = False, include_all: bool = False,
         author: Optional[str] = None
     ) -> list[PullRequestInfo]:
-        """Get all open PRs where the current user's review is requested across multiple repositories.
-
-        Args:
-            approved_by_me: If True, only return PRs that I have approved.
-            reviewed_by_me: If True, return PRs that I have reviewed (any review state).
-            include_all: If True, return all PRs where user is involved as reviewer
-                (pending + reviewed + approved). Overrides other flags.
-            author: If provided, filter PRs to only include those authored by this user.
-        """
         if not repos:
             return []
 
@@ -1983,27 +1779,14 @@ class GitHubClient:
 
         all_prs = self._fetch_multi_repo_prs(pr_data)
 
-        # If approved_by_me, we need to filter PRs where we actually approved
-        if not include_all and approved_by_me:
-            all_prs = self.filter_prs_approved_by_user(all_prs, username)
-        # If reviewed_by_me, filter to PRs where user has reviewed but NOT approved
-        elif not include_all and reviewed_by_me:
-            all_prs = self.filter_prs_reviewed_not_approved_by_user(all_prs, username)
+        if not include_all and (approved_by_me or reviewed_by_me):
+            states = ('APPROVED',) if approved_by_me else ('COMMENTED', 'CHANGES_REQUESTED')
+            all_prs = [pr for pr in all_prs if pr.review_status.review_states.get(username) in states]
 
         all_prs.sort(key=lambda pr: (pr.updated_at, pr.number), reverse=True)
         return all_prs
 
-    def get_assigned_prs_for_repo(self, owner: str, name: str, author: Optional[str] = None) -> list[PullRequestInfo]:
-        return self.get_all_assigned_prs([(owner, name)], author=author)
-
-    def get_all_assigned_prs(self, repos: list[tuple[str, str]], author: Optional[str] = None) -> list[PullRequestInfo]:
-        """Get all open PRs where the current user is assigned across multiple repositories.
-
-        Uses a single consolidated search query instead of one per repo to reduce API calls.
-
-        Args:
-            author: If provided, filter PRs to only include those authored by this user.
-        """
+    def get_all_assigned_prs(self, repos: Repositories, author: Optional[str] = None) -> list[PullRequestInfo]:
         if not repos:
             return []
 
@@ -2015,41 +1798,10 @@ class GitHubClient:
         if author:
             query += f" author:{author}"
 
-        return self._consolidated_search_and_fetch(repos, query, lambda pr: (pr.updated_at, pr.number))
-
-    def _filter_prs_by_user_review_state(
-        self,
-        prs: list[PullRequestInfo],
-        username: str,
-        state_predicate: callable,
-    ) -> list[PullRequestInfo]:
-        """Filter PRs based on a user's latest review state.
-
-        Uses review_states already populated on each PR's review_status from the
-        initial PR fetch, so this is a pure in-memory filter with no extra API calls.
-
-        Args:
-            prs: List of PRs to filter
-            username: GitHub username to check review state for
-            state_predicate: Function(state: str) -> bool that returns True if the state matches
-        """
-        return [pr for pr in prs if state_predicate(pr.review_status.review_states.get(username))]
-
-    def filter_prs_approved_by_user(
-        self, prs: list[PullRequestInfo], username: str
-    ) -> list[PullRequestInfo]:
-        """Filter PRs to only include those approved by the given user."""
-        return self._filter_prs_by_user_review_state(
-            prs, username, lambda state: state == 'APPROVED'
-        )
-
-    def filter_prs_reviewed_not_approved_by_user(
-        self, prs: list[PullRequestInfo], username: str
-    ) -> list[PullRequestInfo]:
-        """Filter PRs to only include those reviewed (but not approved) by the given user."""
-        return self._filter_prs_by_user_review_state(
-            prs, username, lambda state: state in ('COMMENTED', 'CHANGES_REQUESTED')
-        )
+        pr_data = self._search_prs_consolidated(query, repos)
+        prs = self._fetch_multi_repo_prs(pr_data)
+        prs.sort(key=lambda pr: (pr.updated_at, pr.number), reverse=True)
+        return prs
 
     def _stats_search(self, repos, qualifiers, fields):
         """Fetch compact PR rows, continuing past the search cap in creation order."""
@@ -2144,7 +1896,7 @@ class GitHubClient:
             return None
         return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
 
-    def get_prs_for_stats(self, repos: list[tuple[str, str]], days: int = 30) -> list[dict]:
+    def get_prs_for_stats(self, repos: Repositories, days: int = 30) -> list[dict]:
         """Get current open PRs and possible open/merge events in the selected window."""
         if not repos:
             return []
@@ -2185,7 +1937,7 @@ class GitHubClient:
             prs.append(row)
         return prs
 
-    def get_reviews_for_stats(self, repos: list[tuple[str, str]], username: str, days: int = 30) -> dict:
+    def get_reviews_for_stats(self, repos: Repositories, username: str, days: int = 30) -> dict:
         """Count each reviewer once per PR in the window, using submitted reviews only."""
         cutoff = self._stats_cutoff(days)
         updated = f' updated:>={cutoff.date()}' if cutoff else ''

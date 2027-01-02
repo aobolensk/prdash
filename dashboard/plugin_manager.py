@@ -53,6 +53,7 @@ from prdash.plugin_api import (
     PullRequestQuery,
 )
 from prdash.plugin_protocol import ProtocolError, read_message, write_message
+from .client_factory import get_client, get_stats_client
 
 logger = logging.getLogger(__name__)
 
@@ -534,8 +535,8 @@ class PluginManager:
         if op == 'delete_user_secret':
             return {'deleted': self.delete_user_secret(user, plugin_id, params['key'])}
         if op == 'resolve_github_token':
-            from .github_client import GitHubClient
-            return {'token': GitHubClient(user)._get_token()}
+            from .github_client import resolve_github_token
+            return {'token': resolve_github_token(user)}
         if op == 'list_tracked_repositories':
             from .models import RepositoryProfile, TrackedRepository
             profile = RepositoryProfile.objects.filter(user=user, id=callback_profile_id).first()
@@ -555,26 +556,19 @@ class PluginManager:
             )
             return {'result': result}
         if op == 'get_username':
-            from .github_client import GitHubClient
-            return {'username': GitHubClient(user).get_username()}
-        if op == 'fetch_open_prs':
-            from .github_client import GitHubClient
+            return {'username': get_client(user).get_username()}
+        if op in ('fetch_open_prs', 'fetch_merged_prs'):
             repos = [tuple(repo) for repo in params['repos']]
-            prs = GitHubClient(user).get_all_user_prs(repos, params.get('author'))
-            return {'prs': [asdict(pr) for pr in prs]}
-        if op == 'fetch_merged_prs':
-            from .github_client import GitHubClient
+            client = get_client(user)
+            fetch = client.get_all_user_prs if op == 'fetch_open_prs' else client.get_all_merged_prs
+            return {'prs': [asdict(pr) for pr in fetch(repos, params.get('author'))]}
+        if op in ('fetch_prs_for_stats', 'fetch_reviews_for_stats'):
             repos = [tuple(repo) for repo in params['repos']]
-            prs = GitHubClient(user).get_all_merged_prs(repos, params.get('author'))
-            return {'prs': [asdict(pr) for pr in prs]}
-        if op == 'fetch_prs_for_stats':
-            from .github_client import GitHubClient
-            repos = [tuple(repo) for repo in params['repos']]
-            return {'prs': GitHubClient(user).get_prs_for_stats(repos, params.get('days', 30))}
-        if op == 'fetch_reviews_for_stats':
-            from .github_client import GitHubClient
-            repos = [tuple(repo) for repo in params['repos']]
-            return GitHubClient(user).get_reviews_for_stats(repos, params['username'], params.get('days', 30))
+            days = params.get('days', 30)
+            client = get_stats_client(user)
+            if op == 'fetch_prs_for_stats':
+                return {'prs': client.get_prs_for_stats(repos, days)}
+            return client.get_reviews_for_stats(repos, params['username'], days)
         raise ValueError(f'Unknown plugin callback: {op}')
 
     @staticmethod
@@ -1213,7 +1207,7 @@ class PluginManager:
         if name == PR_LIST_QUERY_HOOK:
             return PullRequestQuery(**value)
         if name == PR_LIST_PROCESS_HOOK:
-            from .github_client import (
+            from .client import (
                 CIStatus, LinkedIssue, PullRequestDependency, PullRequestInfo, PullRequestStack, ReviewStatus,
                 StackLayer,
             )

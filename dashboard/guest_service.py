@@ -11,9 +11,8 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from .github_client import (
-    CIStatus, GitHubClient, PullRequestInfo, PullRequestStack, ReviewStatus, StackLayer, without_stack_layers,
-)
+from .client import CIStatus, PullRequestInfo, PullRequestStack, ReviewStatus, StackLayer
+from .github_client import parse_pull_request_dependencies, without_stack_layers
 from .github_transport import GitHubError, GitHubTransport
 from prdash.plugin_api import GITHUB_API_VERSION
 
@@ -226,7 +225,7 @@ def fetch_guest_dashboard_pull_requests(repositories, page=1, page_size=25):
                     additions=0,
                     deletions=0,
                     branch_name=row['branch_name'],
-                    dependencies=GitHubClient._parse_pull_request_dependencies(
+                    dependencies=parse_pull_request_dependencies(
                         row.get('body'), repository['owner'], repository['name'],
                     ),
                     head_repo_owner=row['head_repo_owner'],

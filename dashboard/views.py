@@ -39,7 +39,8 @@ from .middleware import (
     GUEST_REPOSITORIES_SESSION_KEY,
     browser_key_hash,
 )
-from .github_client import GitHubClient
+from .client import Client
+from .client_factory import get_client
 from .github_transport import validate_token
 from .guest_service import enrich_guest_pull_requests, fetch_guest_dashboard_pull_requests
 from .listing import list_context, list_render_hash, paginate, render_list_partial, sidebar_links
@@ -84,11 +85,6 @@ def _get_user_preferences(user):
     """Get or create user preferences with defaults."""
     prefs, _ = UserPreferences.objects.get_or_create(user=user)
     return prefs
-
-
-def _exclude_own_prs(prs, username):
-    """Filter out PRs authored by the given user."""
-    return [pr for pr in prs if pr.author != username]
 
 
 def _parse_repo_input(repo_input):
@@ -309,13 +305,12 @@ def remove_guest_repository(request):
     return redirect('dashboard:guest_dashboard')
 
 
-def _run_pr_list_query(request, current_username, active_tab, owner=None, repo=None, query_defaults=None):
+def _run_pr_list_query(request, current_username, active_tab, owner=None, repo=None):
     plugin_context = PullRequestListContext(
         request=request,
         active_tab=active_tab,
         current_username=current_username,
         current_repo=(owner, repo) if owner and repo else None,
-        query_defaults=query_defaults or {},
     )
     query = plugin_manager.run_hook(
         PR_LIST_QUERY_HOOK,
@@ -343,7 +338,7 @@ def _cached_pr_counts(user, profile):
     }
 
 
-def _unread_pr_keys(user, prs, username, client):
+def _unread_pr_keys(user, prs, username, client: Client):
     prs_by_key = {
         (pr.repo_full_name.casefold(), pr.number): pr
         for pr in prs
@@ -412,10 +407,15 @@ def _render_pr_list_page(request, context, *, user_prefs):
     return response
 
 
-def _pr_list_view(request, *, fetch_prs, active_tab,
-                  owner=None, repo=None, post_filter=None, post_filter_factory=None,
-                  base_fetch_options=None, query_defaults=None, author_required=False,
-                  plugin_page=None):
+def _list_repositories(context):
+    repo = context['current_repo']
+    if repo:
+        return [(repo.owner, repo.name)]
+    return list(context['repos'].filter(enabled=True).values_list('owner', 'name'))
+
+
+def _pr_list_view(request, *, fetch_prs, active_tab, owner=None, repo=None, exclude_own=False,
+                  base_fetch_options=None, author_required=False, plugin_page=None):
     profile = request.repository_profile
     user_prefs = _get_user_preferences(request.user)
     tab_titles = {
@@ -431,11 +431,9 @@ def _pr_list_view(request, *, fetch_prs, active_tab,
     current_repo = context['current_repo']
     fetch_on_demand = bool(plugin_page and plugin_page['fetch_on_demand'])
 
-    client = GitHubClient(request.user)
+    client = get_client(request.user)
     current_username = client.get_username()
-    plugin_context, query = _run_pr_list_query(
-        request, current_username, active_tab, owner, repo, query_defaults,
-    )
+    plugin_context, query = _run_pr_list_query(request, current_username, active_tab, owner, repo)
     author = query.parameters.get('author') or None
     if author_required:
         author = request.GET.get('author', '').strip() or None
@@ -449,23 +447,20 @@ def _pr_list_view(request, *, fetch_prs, active_tab,
         context['defer_content_url'] = request.get_full_path()
         return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
-    fetch_options = dict(base_fetch_options or {})
-    fetch_options.update(query.fetch_options)
-    if author_required and author:
-        fetch_options['author'] = author
-
     cache_gen = cache.get(f"pr_results_gen:{request.user.id}", 0)
     query_cache_vary = _query_cache_vary(query, (author or '') if author_required else None)
     pr_fetch = None
 
-    if current_repo:
-        prs = fetch_prs(client, owner, repo, fetch_options) if author or not author_required else []
-    elif fetch_on_demand:
+    if fetch_on_demand:
         pr_fetch = _pr_fetch_context(request.user, profile, plugin_page, query_cache_vary)
         prs = list(pr_fetch['snapshot']['prs']) if pr_fetch['snapshot'] else []
+    elif author_required and not author:
+        prs = []
     else:
-        repo_tuples = list(repos.filter(enabled=True).values_list('owner', 'name'))
-        prs = fetch_prs(client, repo_tuples, fetch_options) if author or not author_required else []
+        fetch_options = {**(base_fetch_options or {}), **query.fetch_options}
+        if author_required:
+            fetch_options['author'] = author
+        prs = fetch_prs(client, _list_repositories(context), fetch_options)
 
     results_cache_key = (
         f"pr_results:{request.user.id}:{profile.id}:{cache_gen}:{request.path}:"
@@ -485,10 +480,8 @@ def _pr_list_view(request, *, fetch_prs, active_tab,
     else:
         cache.set(results_cache_key, prs, PR_RESULTS_CACHE_TTL)
 
-    if post_filter_factory:
-        post_filter = post_filter_factory(client)
-    if post_filter and current_username:
-        prs = post_filter(prs, current_username)
+    if exclude_own and current_username:
+        prs = [pr for pr in prs if pr.author != current_username]
 
     prs = plugin_manager.run_hook(
         PR_LIST_PROCESS_HOOK,
@@ -536,7 +529,7 @@ def _pr_list_view(request, *, fetch_prs, active_tab,
         job_state=pr_fetch and (pr_fetch['job'] or {}).get('state'),
     )
     if request.headers.get('HX-Request') == 'true':
-        return render_list_partial(request, context, client)
+        return render_list_partial(request, context)
     return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
 
@@ -574,18 +567,22 @@ def update_pr_read_state(request):
 
 
 @login_required
-def pr_list(request):
+def pr_list(request, owner=None, repo=None):
     return _pr_list_view(
         request,
+        owner=owner,
+        repo=repo,
         fetch_prs=lambda c, repos, options: c.get_all_user_prs(repos, **options),
         active_tab='open',
     )
 
 
 @login_required
-def merged_pr_list(request):
+def merged_pr_list(request, owner=None, repo=None):
     return _pr_list_view(
         request,
+        owner=owner,
+        repo=repo,
         fetch_prs=lambda c, repos, options: c.get_all_merged_prs(repos, **options),
         active_tab='merged',
     )
@@ -612,36 +609,14 @@ def author_merged_pr_list(request):
 
 
 @login_required
-def repo_pr_list(request, owner, repo):
+def review_requests_list(request, owner=None, repo=None):
     return _pr_list_view(
         request,
-        fetch_prs=lambda c, o, r, options: c.get_user_prs_for_repo(o, r, **options),
-        active_tab='open',
         owner=owner,
         repo=repo,
-    )
-
-
-@login_required
-def repo_merged_pr_list(request, owner, repo):
-    return _pr_list_view(
-        request,
-        fetch_prs=lambda c, o, r, options: c.get_merged_prs_for_repo(o, r, **options),
-        active_tab='merged',
-        owner=owner,
-        repo=repo,
-    )
-
-
-@login_required
-def review_requests_list(request):
-    return _pr_list_view(
-        request,
-        fetch_prs=lambda c, repos, options: c.get_all_review_requests(
-            repos, **options
-        ),
+        fetch_prs=lambda c, repos, options: c.get_all_review_requests(repos, **options),
         active_tab='review_requests',
-        post_filter=_exclude_own_prs,
+        exclude_own=True,
         base_fetch_options={'include_all': True},
     )
 
@@ -657,9 +632,11 @@ def review_reviewed_list(request):
 
 
 @login_required
-def assigned_list(request):
+def assigned_list(request, owner=None, repo=None):
     return _pr_list_view(
         request,
+        owner=owner,
+        repo=repo,
         fetch_prs=lambda c, repos, options: c.get_all_assigned_prs(repos, **options),
         active_tab='assigned',
     )
@@ -675,12 +652,8 @@ def _issue_list_view(request, *, state, owner=None, repo=None):
         context['defer_content_url'] = request.get_full_path()
         return _render_pr_list_page(request, context, user_prefs=user_prefs)
 
-    client = GitHubClient(request.user)
-    current_repo = context['current_repo']
-    repo_tuples = (
-        [(current_repo.owner, current_repo.name)]
-        if current_repo else list(context['repos'].filter(enabled=True).values_list('owner', 'name'))
-    )
+    client = get_client(request.user)
+    repo_tuples = _list_repositories(context)
     issues = client.get_assigned_issues(repo_tuples, state=state)
     context['total_count'] = len(issues)
     issues, page_obj = paginate(request, issues, user_prefs.pr_list_page_size)
@@ -692,7 +665,7 @@ def _issue_list_view(request, *, state, owner=None, repo=None):
         'page_obj': page_obj,
     })
     context['issue_render_hash'] = list_render_hash(request, context, issues, has_repos=bool(repo_tuples))
-    return render_list_partial(request, context, client)
+    return render_list_partial(request, context)
 
 
 @login_required
@@ -716,21 +689,6 @@ def repo_closed_assigned_issues_list(request, owner, repo):
 
 
 @login_required
-def repo_review_requests_list(request, owner, repo):
-    return _pr_list_view(
-        request,
-        fetch_prs=lambda c, o, r, options: c.get_review_requests_for_repo(
-            o, r, **options
-        ),
-        active_tab='review_requests',
-        owner=owner,
-        repo=repo,
-        post_filter=_exclude_own_prs,
-        base_fetch_options={'include_all': True},
-    )
-
-
-@login_required
 def repo_review_approved_list(request, owner, repo):
     url = reverse(
         'dashboard:repo_review_requests_list',
@@ -746,17 +704,6 @@ def repo_review_reviewed_list(request, owner, repo):
         kwargs={'owner': owner, 'repo': repo},
     )
     return redirect(f'{url}?my_review=reviewed')
-
-
-@login_required
-def repo_assigned_list(request, owner, repo):
-    return _pr_list_view(
-        request,
-        fetch_prs=lambda c, o, r, options: c.get_assigned_prs_for_repo(o, r, **options),
-        active_tab='assigned',
-        owner=owner,
-        repo=repo,
-    )
 
 
 _PLUGIN_PAGE_FETCHERS = {
@@ -775,7 +722,7 @@ def plugin_pr_list(request, plugin_id, name):
         request,
         fetch_prs=_PLUGIN_PAGE_FETCHERS[page['source']],
         active_tab=page['tab'],
-        post_filter=_exclude_own_prs,
+        exclude_own=True,
         plugin_page=page,
     )
 
@@ -862,7 +809,7 @@ def _run_pr_fetch(user, key, job, fetch_prs, repo_tuples, fetch_options):
             job.update(phase=phase, done=done, total=total)
 
     try:
-        client = GitHubClient(user)
+        client = get_client(user)
         prs = fetch_prs(client, repo_tuples, {**fetch_options, 'progress': progress})
         partial = bool(client.errors or client.warnings)
         snapshot_key = f'pr_snapshot:{key}'
@@ -890,7 +837,7 @@ def plugin_pr_list_fetch(request, plugin_id, name):
     if page is None or not page['fetch_on_demand'] or page['source'] not in _PLUGIN_PAGE_FETCHERS:
         raise Http404
     profile = request.repository_profile
-    _, query = _run_pr_list_query(request, GitHubClient(request.user).get_username(), page['tab'])
+    _, query = _run_pr_list_query(request, get_client(request.user).get_username(), page['tab'])
     key = _pr_fetch_key(request.user, profile, page, _query_cache_vary(query))
     if request.method == 'POST':
         repo_tuples = [
@@ -975,7 +922,7 @@ def add_repo(request):
     if not owner or not name:
         return _render_repo_list(request, errors=['Invalid format. Use owner/repo'])
 
-    client = GitHubClient(request.user)
+    client = get_client(request.user)
     valid, message = client.validate_repo(owner, name)
     if not valid:
         return _render_repo_list(request, errors=[message])
@@ -1024,7 +971,7 @@ def pr_suggestions(request):
         return HttpResponse(headers={'HX-Reswap': 'delete'})
 
     repos = TrackedRepository.objects.filter(user=request.user, profile=request.repository_profile, enabled=True)
-    suggestions = GitHubClient(request.user).get_pr_suggestions([repo.full_name for repo in repos])
+    suggestions = get_client(request.user).get_pr_suggestions([repo.full_name for repo in repos])
     render_hash = hashlib.sha256(json.dumps(suggestions).encode()).hexdigest()
     if request.headers.get('X-PR-Suggestions-Hash') == render_hash:
         return HttpResponse(status=204)

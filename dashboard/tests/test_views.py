@@ -9,9 +9,10 @@ from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from dashboard.github_client import CIStatus, IssueInfo, PullRequestInfo, ReviewStatus
+from dashboard.client import CIStatus, IssueInfo, PullRequestInfo, ReviewStatus
 from dashboard.models import PersonalAccessToken, TrackedRepository, UserPreferences
 from dashboard import views
+from dashboard.tests.helpers import mock_dashboard_client
 from dashboard.views import _parse_repo_input
 
 
@@ -188,7 +189,7 @@ class RepositoryManagementTests(TestCase):
         for tab in self.count_tabs:
             self.assertIsNone(cache.get(f'pr_count:{self.user.id}:{tab}'))
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_add_repo_valid_format(self, mock_github_client):
         """Verify adding repo with owner/repo format."""
         self._prime_pr_caches()
@@ -208,7 +209,7 @@ class RepositoryManagementTests(TestCase):
         ).exists())
         self._assert_pr_caches_invalidated()
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_add_repo_https_url(self, mock_github_client):
         """Verify adding repo via HTTPS URL."""
         mock_client = MagicMock()
@@ -238,7 +239,7 @@ class RepositoryManagementTests(TestCase):
         self.assertIn('showErrors', response['HX-Trigger'])
         self.assertFalse(TrackedRepository.objects.filter(user=self.user).exists())
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_add_repo_duplicate(self, mock_github_client):
         """Verify error on duplicate repo."""
         mock_client = MagicMock()
@@ -309,16 +310,10 @@ class HTMXResponseTests(TestCase):
         self.client.login(username='testuser', password='testpass')
         cache.clear()
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_list_htmx_returns_partial(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_list_htmx_returns_partial(self, get_client):
         """Verify partial template for HX-Request."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        mock_dashboard_client(get_client)
 
         response = self.client.get(
             reverse('dashboard:pr_list'),
@@ -328,16 +323,10 @@ class HTMXResponseTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, 'dashboard/partials/_pr_content.html')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_count_outlasts_slower_tab_refresh(self, mock_github_client):
-        mock_client = MagicMock()
+    @patch('dashboard.views.get_client')
+    def test_pr_count_outlasts_slower_tab_refresh(self, get_client):
+        mock_client = mock_dashboard_client(get_client)
         mock_client.get_all_review_requests.return_value = [PluginPrListPageViewTests.make_pr(n) for n in range(3)]
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
 
         self.client.get(reverse('dashboard:review_requests_list'), HTTP_HX_REQUEST='true')
         later = timezone.now().timestamp() + 30 * 60
@@ -377,15 +366,10 @@ class HTMXResponseTests(TestCase):
             self.assertIn('showWarnings', json.loads(partial.headers['HX-Trigger']))
         post.assert_called_once()
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_list_full_page(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_list_full_page(self, get_client):
         """Verify full template without HX-Request."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_github_client.return_value = mock_client
+        mock_dashboard_client(get_client)
 
         response = self.client.get(reverse('dashboard:pr_list'))
 
@@ -393,18 +377,12 @@ class HTMXResponseTests(TestCase):
         self.assertTemplateUsed(response, 'dashboard/pr_list.html')
         self.assertIn('no-store', response['Cache-Control'])
 
-    @patch('dashboard.views.GitHubClient')
-    def test_tracked_repo_link_preserves_tab_urls_and_repo_scope(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_tracked_repo_link_preserves_tab_urls_and_repo_scope(self, get_client):
         """Render repository navigation and fetch only the selected repository."""
         TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_user_prs_for_repo.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        TrackedRepository.objects.create(user=self.user, owner='other', name='project')
+        mock_client = mock_dashboard_client(get_client)
 
         response = self.client.get(reverse('dashboard:pr_list'))
         content = response.content.decode()
@@ -425,20 +403,22 @@ class HTMXResponseTests(TestCase):
         for tab, url in repo_urls.items():
             self.assertIn(f'data-url-{tab}="{url}"', content)
 
-        response = self.client.get(repo_urls['my_prs'], HTTP_HX_REQUEST='true')
+        for tab, fetch, options in [
+            ('my_prs', mock_client.get_all_user_prs, {}),
+            ('merged', mock_client.get_all_merged_prs, {}),
+            ('review_requests', mock_client.get_all_review_requests, {'include_all': True}),
+            ('assigned', mock_client.get_all_assigned_prs, {}),
+        ]:
+            with self.subTest(tab=tab):
+                fetch.return_value = []
+                response = self.client.get(repo_urls[tab], HTTP_HX_REQUEST='true')
+                self.assertEqual(response.status_code, 200)
+                fetch.assert_called_once_with([('owner', 'repo')], **options)
 
-        self.assertEqual(response.status_code, 200)
-        mock_client.get_user_prs_for_repo.assert_called_once_with('owner', 'repo')
-
-    @patch('dashboard.views.GitHubClient')
-    def test_author_pr_list_fetches_selected_author(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_author_pr_list_fetches_selected_author(self, get_client):
         """Verify the author tab fetches open PRs for the selected author."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_github_client.return_value = mock_client
+        mock_client = mock_dashboard_client(get_client)
 
         response = self.client.get(
             reverse('dashboard:author_pr_list'),
@@ -461,14 +441,10 @@ class HTMXResponseTests(TestCase):
         self.assertContains(page, 'Pull Requests by octocat')
         self.assertContains(page, 'Loading pull requests')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_author_pr_list_without_author_does_not_fetch(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_author_pr_list_without_author_does_not_fetch(self, get_client):
         """Verify the author tab prompts for an author before querying GitHub."""
-        mock_client = MagicMock()
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_github_client.return_value = mock_client
+        mock_client = mock_dashboard_client(get_client)
 
         response = self.client.get(reverse('dashboard:author_pr_list'), HTTP_HX_REQUEST='true')
 
@@ -476,15 +452,11 @@ class HTMXResponseTests(TestCase):
         mock_client.get_all_user_prs.assert_not_called()
         self.assertContains(response, 'Enter a GitHub username to view their pull requests.')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_author_merged_pr_list_fetches_selected_author(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_author_merged_pr_list_fetches_selected_author(self, get_client):
         """Verify the author tab can show merged PRs for the selected author."""
-        mock_client = MagicMock()
+        mock_client = mock_dashboard_client(get_client)
         mock_client.get_all_merged_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_github_client.return_value = mock_client
 
         response = self.client.get(
             reverse('dashboard:author_merged_pr_list'),
@@ -497,21 +469,21 @@ class HTMXResponseTests(TestCase):
         self.assertContains(response, 'class="tab active"')
         self.assertContains(response, 'href="/prs/by-author/?author=octocat"')
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_merged_repo_shell_preserves_view_and_scope(self, github):
         TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
         github.return_value.get_username.return_value = 'testuser'
         url = reverse('dashboard:repo_merged_pr_list', args=['owner', 'repo'])
         response = self.client.get(url, {'page': 2})
 
-        github.return_value.get_merged_prs_for_repo.assert_not_called()
+        github.return_value.get_all_merged_prs.assert_not_called()
         self.assertContains(response, 'data-current-tab="merged"')
         self.assertContains(response, 'data-current-repo="owner/repo"')
         self.assertContains(response, f'hx-get="{url}?page=2" hx-trigger="load"')
         self.assertContains(response, 'href="/prs/" class="sidebar-link active"')
         self.assertContains(response, 'href="/issues/owner/repo/" class="sidebar-link"')
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_repo_issue_navigation_keeps_state_and_refresh_settings(self, github):
         TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
         UserPreferences.objects.create(user=self.user, auto_refresh_issues=True, auto_refresh_interval_issues=2)
@@ -524,7 +496,8 @@ class HTMXResponseTests(TestCase):
 
         client = github.return_value
         client.get_assigned_issues.return_value = []
-        client.get_notification_triggers.return_value = {}
+        client.errors = ['Access denied']
+        client.warnings = ['Partial results']
         response = self.client.get(url, HTTP_HX_REQUEST='true')
         client.get_assigned_issues.assert_called_once_with([('owner', 'repo')], state='closed')
         self.assertContains(response, 'No closed assigned issues found.')
@@ -532,15 +505,18 @@ class HTMXResponseTests(TestCase):
         self.assertNotContains(response, 'id="pr-search-toggle"')
         triggers = json.loads(response['HX-Trigger'])
         self.assertEqual(triggers['repoChanged'], 'owner/repo')
+        self.assertEqual(triggers['showErrors'], client.errors)
+        self.assertEqual(triggers['showWarnings'], client.warnings)
         self.assertEqual(triggers['issueStateChanged'], 'closed')
         self.assertEqual(triggers['tabChanged'], 'issues')
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_poll_updates_pagination_when_only_the_next_page_changes(self, github):
         TrackedRepository.objects.create(user=self.user, owner='owner', name='repo')
         UserPreferences.objects.create(user=self.user, pr_list_page_size=1)
         client = github.return_value
-        client.get_notification_triggers.return_value = {}
+        client.errors = []
+        client.warnings = []
         now = timezone.now()
         issues = [
             IssueInfo(
@@ -568,11 +544,11 @@ class HTMXResponseTests(TestCase):
         self.assertContains(last, 'Issue 2')
         self.assertEqual(last.context['page_obj'].number, 2)
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_list_pagination_has_single_direct_page_input(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_list_pagination_has_single_direct_page_input(self, get_client):
         """Verify the current page is an editable page-number input."""
         UserPreferences.objects.create(user=self.user, pr_list_page_size=25)
-        mock_client = MagicMock()
+        mock_client = mock_dashboard_client(get_client)
         now = timezone.now()
         mock_client.get_all_user_prs.return_value = [
             PullRequestInfo(
@@ -594,10 +570,6 @@ class HTMXResponseTests(TestCase):
             )
             for number in range(1, 27)
         ]
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_github_client.return_value = mock_client
 
         response = self.client.get(reverse('dashboard:pr_list'), {'page': 2}, HTTP_HX_REQUEST='true')
         content = response.content.decode()
@@ -611,16 +583,10 @@ class HTMXResponseTests(TestCase):
         self.assertIn('max="2"', content)
         self.assertIn('aria-label="Page number"', content)
 
-    @patch('dashboard.views.GitHubClient')
-    def test_htmx_trigger_headers(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_htmx_trigger_headers(self, get_client):
         """Verify HX-Trigger headers set correctly."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        mock_dashboard_client(get_client)
 
         response = self.client.get(
             reverse('dashboard:pr_list'),
@@ -632,16 +598,10 @@ class HTMXResponseTests(TestCase):
         self.assertIn('tabChanged', triggers)
         self.assertEqual(triggers['pageTitle'], 'My PRs - PR Dashboard')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_author_pr_list_htmx_sets_browser_title(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_author_pr_list_htmx_sets_browser_title(self, get_client):
         """Verify the author tab updates the browser title after an HTMX swap."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        mock_dashboard_client(get_client)
 
         response = self.client.get(
             reverse('dashboard:author_pr_list'),
@@ -652,16 +612,10 @@ class HTMXResponseTests(TestCase):
         self.assertEqual(triggers['pageTitle'], 'PRs by Author - PR Dashboard')
         self.assertContains(response, 'autocomplete="off"')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_list_htmx_repeat_poll_with_no_changes_skips_render(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_list_htmx_repeat_poll_with_no_changes_skips_render(self, get_client):
         """A second poll with unchanged PRs should return 204 instead of re-rendering."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        mock_dashboard_client(get_client)
 
         first = self.client.get(
             reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true', HTTP_HX_TRIGGER='auto-refresh-container'
@@ -678,17 +632,11 @@ class HTMXResponseTests(TestCase):
         self.assertEqual(second.status_code, 204)
         self.assertEqual(second['HX-Reswap'], 'none')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_list_htmx_repeat_navigation_with_no_changes_still_renders(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_list_htmx_repeat_navigation_with_no_changes_still_renders(self, get_client):
         """Tab/filter navigation (not an auto-refresh poll) must never be skipped, even
         if it happens to revisit a URL an auto-refresh poll already rendered."""
-        mock_client = MagicMock()
-        mock_client.get_all_user_prs.return_value = []
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        mock_dashboard_client(get_client)
 
         first = self.client.get(
             reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true', HTTP_HX_TRIGGER='auto-refresh-container'
@@ -699,17 +647,11 @@ class HTMXResponseTests(TestCase):
         self.assertEqual(second.status_code, 200)
         self.assertTemplateUsed(second, 'dashboard/partials/_pr_content.html')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_list_htmx_repeat_poll_with_changes_rerenders(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_list_htmx_repeat_poll_with_changes_rerenders(self, get_client):
         """A second poll with changed PR data should still return the full partial."""
-        mock_client = MagicMock()
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
+        mock_client = mock_dashboard_client(get_client)
 
-        mock_client.get_all_user_prs.return_value = []
         older_browser = Client()
         older_browser.login(username='testuser', password='testpass')
         old_content = older_browser.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
@@ -719,7 +661,6 @@ class HTMXResponseTests(TestCase):
         )
         self.assertEqual(first.status_code, 200)
 
-        from dashboard.github_client import PullRequestInfo, CIStatus, ReviewStatus
         from datetime import datetime, timezone
 
         mock_client.get_all_user_prs.return_value = [
@@ -874,14 +815,9 @@ class PluginPrListPageViewTests(TestCase):
             self.addCleanup(patcher.stop)
         self.url = reverse('dashboard:plugin_pr_list', args=['page-plugin', 'triage'])
 
-    def mock_client(self, mock_github_client, prs):
-        mock_client = MagicMock()
+    def mock_client(self, get_client, prs):
+        mock_client = mock_dashboard_client(get_client)
         mock_client.get_all_open_prs.return_value = prs
-        mock_client.get_username.return_value = 'testuser'
-        mock_client.errors = []
-        mock_client.warnings = []
-        mock_client.get_notification_triggers.return_value = {}
-        mock_github_client.return_value = mock_client
         return mock_client
 
     @staticmethod
@@ -896,10 +832,10 @@ class PluginPrListPageViewTests(TestCase):
             draft=False, additions=1, deletions=1, plugin_annotations=annotations or {},
         )
 
-    @patch('dashboard.views.GitHubClient')
-    def test_full_page_lists_open_prs_of_others_and_links_the_page(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_full_page_lists_open_prs_of_others_and_links_the_page(self, get_client):
         TrackedRepository.objects.create(user=self.user, owner='o', name='r')
-        mock_client = self.mock_client(mock_github_client, [self.make_pr(1), self.make_pr(2, author='testuser')])
+        mock_client = self.mock_client(get_client, [self.make_pr(1), self.make_pr(2, author='testuser')])
 
         content = self.client.get(self.url, HTTP_HX_REQUEST='true')
         response = self.client.get(self.url)
@@ -913,18 +849,18 @@ class PluginPrListPageViewTests(TestCase):
         self.assertContains(response, f'hx-get="{self.url}"')
         self.assertContains(response, '<title>Triage')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_unknown_page_returns_404(self, mock_github_client):
-        self.mock_client(mock_github_client, [])
+    @patch('dashboard.views.get_client')
+    def test_unknown_page_returns_404(self, get_client):
+        self.mock_client(get_client, [])
         with patch('dashboard.views.plugin_manager.pr_list_page', return_value=None):
             response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 404)
 
-    @patch('dashboard.views.GitHubClient')
-    def test_poll_rerenders_when_only_an_annotation_changes(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_poll_rerenders_when_only_an_annotation_changes(self, get_client):
         TrackedRepository.objects.create(user=self.user, owner='o', name='r')
-        mock_client = self.mock_client(mock_github_client, [self.make_pr(1, annotations={'page-plugin': 1})])
+        mock_client = self.mock_client(get_client, [self.make_pr(1, annotations={'page-plugin': 1})])
         first = self.client.get(self.url, HTTP_HX_REQUEST='true', HTTP_HX_TRIGGER='auto-refresh-container')
         poll_headers = {
             'HTTP_HX_REQUEST': 'true',
@@ -977,9 +913,9 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
             job['thread'].join(5)
         return response
 
-    @patch('dashboard.views.GitHubClient')
-    def test_page_does_not_fetch_until_asked(self, mock_github_client):
-        mock_client = self.mock_client(mock_github_client, [self.make_pr(1)])
+    @patch('dashboard.views.get_client')
+    def test_page_does_not_fetch_until_asked(self, get_client):
+        mock_client = self.mock_client(get_client, [self.make_pr(1)])
 
         response = self.client.get(self.url)
         status = self.client.get(self.fetch_url).json()
@@ -990,9 +926,9 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
         self.assertNotContains(response, 'PR 1')
         self.assertEqual(status, {'state': 'idle'})
 
-    @patch('dashboard.views.GitHubClient')
-    def test_fetch_reports_progress_and_the_page_renders_its_result(self, mock_github_client):
-        mock_client = self.mock_client(mock_github_client, [self.make_pr(1), self.make_pr(2, author='testuser')])
+    @patch('dashboard.views.get_client')
+    def test_fetch_reports_progress_and_the_page_renders_its_result(self, get_client):
+        mock_client = self.mock_client(get_client, [self.make_pr(1), self.make_pr(2, author='testuser')])
 
         def get_all_open_prs(repos, exclude_author=None, progress=None):
             progress('Searching repositories', 1, 1)
@@ -1013,9 +949,9 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
         self.assertContains(page, 'fetched just now')
         self.assertEqual(mock_client.get_all_open_prs.call_count, 1)
 
-    @patch('dashboard.views.GitHubClient')
-    def test_refresh_after_a_fetch_rerenders_even_without_new_prs(self, mock_github_client):
-        self.mock_client(mock_github_client, [])
+    @patch('dashboard.views.get_client')
+    def test_refresh_after_a_fetch_rerenders_even_without_new_prs(self, get_client):
+        self.mock_client(get_client, [])
         poll = {'HTTP_HX_REQUEST': 'true', 'HTTP_HX_TRIGGER': 'auto-refresh-container'}
         before = self.client.get(self.url, **poll)
 
@@ -1025,9 +961,9 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
         self.assertEqual(after.status_code, 200)
         self.assertContains(after, '0 PRs')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_partial_fetch_keeps_the_previous_complete_list(self, mock_github_client):
-        mock_client = self.mock_client(mock_github_client, [self.make_pr(1)])
+    @patch('dashboard.views.get_client')
+    def test_partial_fetch_keeps_the_previous_complete_list(self, get_client):
+        mock_client = self.mock_client(get_client, [self.make_pr(1)])
         self.fetch()
         mock_client.get_all_open_prs.return_value = []
         mock_client.warnings = ['Rate limit hit. Not loaded: o/r']
@@ -1039,9 +975,9 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
         self.assertEqual(status['warnings'], ['Rate limit hit. Not loaded: o/r'])
         self.assertContains(page, 'PR 1')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_failed_fetch_is_reported(self, mock_github_client):
-        mock_client = self.mock_client(mock_github_client, [])
+    @patch('dashboard.views.get_client')
+    def test_failed_fetch_is_reported(self, get_client):
+        mock_client = self.mock_client(get_client, [])
         mock_client.get_all_open_prs.side_effect = RuntimeError('boom')
 
         with self.assertLogs('dashboard.views', level='ERROR'):
@@ -1050,9 +986,9 @@ class FetchOnDemandPageTests(PluginPrListPageViewTests):
 
         self.assertEqual((status['state'], status['errors']), ('failed', ['Fetching pull requests failed']))
 
-    @patch('dashboard.views.GitHubClient')
-    def test_fetch_endpoint_is_only_for_fetch_on_demand_pages(self, mock_github_client):
-        self.mock_client(mock_github_client, [])
+    @patch('dashboard.views.get_client')
+    def test_fetch_endpoint_is_only_for_fetch_on_demand_pages(self, get_client):
+        self.mock_client(get_client, [])
         with patch('dashboard.views.plugin_manager.pr_list_page', return_value=PluginPrListPageViewTests.PAGE):
             response = self.client.post(self.fetch_url)
 

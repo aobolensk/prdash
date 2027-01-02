@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import requests
 from django.contrib.auth.models import User
@@ -19,8 +19,9 @@ from dashboard.models import (
     PluginUserData,
     TrackedRepository,
 )
-from dashboard.github_client import CIStatus, PullRequestInfo, ReviewStatus
+from dashboard.client import CIStatus, PullRequestInfo, ReviewStatus, StatsClient
 from dashboard.plugin_manager import PluginDescriptor, PluginManager, _compile_template, plugin_manager
+from dashboard.tests.helpers import mock_dashboard_client
 from prdash.plugin_worker import _Registration, _WorkerRegistrar
 from prdash.plugin_api import (
     PLUGIN_API_VERSION,
@@ -597,8 +598,9 @@ class ReferencePluginIntegrationTests(TestCase):
             PluginConfiguration.objects.filter(user=self.user, enabled=True).exists()
         )
 
-    @patch('dashboard.github_client.GitHubClient')
-    def test_stats_panel_and_separate_review_load(self, github):
+    @patch('dashboard.plugin_manager.get_stats_client')
+    @patch('dashboard.plugin_manager.get_client')
+    def test_stats_panel_and_separate_review_load(self, get_client, get_stats_client):
         panel = '/prs/_panels/stats/stats/'
         self.assertEqual(self.client.get(panel).status_code, 404)
         plugin_manager.configure_user(self.user, ['stats', 'tabs'], {'stats': ['github.read', 'repos.read']})
@@ -614,11 +616,13 @@ class ReferencePluginIntegrationTests(TestCase):
         self.assertEqual(json.loads(fragment['HX-Trigger'])['tabChanged'], 'plugin:stats:stats')
         self.assertContains(fragment, '/plugins/stats/content/?days=7')
         self.assertNotContains(fragment, '<html')
-        github.assert_not_called()
+        get_client.assert_not_called()
+        get_stats_client.assert_not_called()
 
-        client = github.return_value
+        client = create_autospec(StatsClient, instance=True, spec_set=True)
+        get_stats_client.return_value = client
         client.get_prs_for_stats.return_value = []
-        client.get_username.return_value = 'dev'
+        get_client.return_value.get_username.return_value = 'dev'
         client.get_reviews_for_stats.side_effect = RuntimeError('review fetch failed')
         url = '/plugins/stats/content/?days=7'
         self.assertContains(self.client.get(url), 'Open PRs')
@@ -634,12 +638,14 @@ class ReferencePluginIntegrationTests(TestCase):
         self.assertNotContains(reviews, 'Reviews Given')
         self.assertNotContains(reviews, 'No collaboration data available')
 
-    @patch('dashboard.github_client.GitHubClient')
-    def test_stats_without_enabled_repos_skip_github(self, github):
+    @patch('dashboard.plugin_manager.get_stats_client')
+    @patch('dashboard.plugin_manager.get_client')
+    def test_stats_without_enabled_repos_skip_github(self, get_client, get_stats_client):
         plugin_manager.configure_user(self.user, ['stats'], {'stats': ['github.read', 'repos.read']})
         TrackedRepository.objects.create(user=self.user, owner='org', name='lib', enabled=False)
         self.assertContains(self.client.get('/plugins/stats/content/'), 'Enable a repository')
-        github.assert_not_called()
+        get_client.assert_not_called()
+        get_stats_client.assert_not_called()
 
     def test_settings_enable_only_selected_plugins(self):
         response = self.client.post(
@@ -719,14 +725,9 @@ class ReferencePluginIntegrationTests(TestCase):
 
         self.assertEqual(response.status_code, 404)
 
-    @patch('dashboard.views.GitHubClient')
-    def test_filter_ui_only_appears_when_plugin_is_enabled(self, mock_github_client):
-        github_client = MagicMock()
-        github_client.get_all_user_prs.return_value = []
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
+    @patch('dashboard.views.get_client')
+    def test_filter_ui_only_appears_when_plugin_is_enabled(self, get_client):
+        mock_dashboard_client(get_client)
 
         disabled_response = self.client.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
         PluginConfiguration.objects.create(
@@ -739,15 +740,15 @@ class ReferencePluginIntegrationTests(TestCase):
         self.assertNotContains(disabled_response, 'CI Status')
         self.assertContains(enabled_response, 'CI Status')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_rerun_button_appears_beside_failed_ci_count(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_rerun_button_appears_beside_failed_ci_count(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='github-actions-rerun-failed-jobs',
             enabled=True,
             granted_permissions=['github.token', 'network'],
         )
-        github_client = MagicMock()
+        github_client = mock_dashboard_client(get_client)
         github_client.get_all_user_prs.return_value = [PullRequestInfo(
             number=123,
             title='Failed CI',
@@ -770,10 +771,6 @@ class ReferencePluginIntegrationTests(TestCase):
             additions=1,
             deletions=1,
         )]
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
 
         response = self.client.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
 
@@ -787,15 +784,15 @@ class ReferencePluginIntegrationTests(TestCase):
             ),
         )
 
-    @patch('dashboard.views.GitHubClient')
-    def test_update_branch_button_appears_only_when_branch_can_be_updated(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_update_branch_button_appears_only_when_branch_can_be_updated(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='github-actions-rerun-failed-jobs',
             enabled=True,
             granted_permissions=['github.token', 'network'],
         )
-        github_client = MagicMock()
+        github_client = mock_dashboard_client(get_client)
         github_client.get_all_user_prs.return_value = [PullRequestInfo(
             number=number,
             title='Change',
@@ -814,10 +811,6 @@ class ReferencePluginIntegrationTests(TestCase):
             deletions=1,
             can_update_branch=can_update_branch,
         ) for number, can_update_branch in ((123, True), (124, False))]
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
 
         response = self.client.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
 
@@ -831,15 +824,15 @@ class ReferencePluginIntegrationTests(TestCase):
         )
         self.assertContains(response, 'name="pr_number" value="123"')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_pr_preview_button_appears_for_every_pull_request(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_pr_preview_button_appears_for_every_pull_request(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='github-pr-preview',
             enabled=True,
             granted_permissions=['github.token', 'network'],
         )
-        github_client = MagicMock()
+        github_client = mock_dashboard_client(get_client)
         github_client.get_all_user_prs.return_value = [PullRequestInfo(
             number=123,
             title='Preview me',
@@ -857,10 +850,6 @@ class ReferencePluginIntegrationTests(TestCase):
             additions=1,
             deletions=1,
         )]
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
 
         response = self.client.get(reverse('dashboard:pr_list'), HTTP_HX_REQUEST='true')
 
@@ -873,14 +862,14 @@ class ReferencePluginIntegrationTests(TestCase):
             ),
         )
 
-    @patch('dashboard.views.GitHubClient')
-    def test_export_links_renders_buttons_with_saved_formats(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_export_links_renders_buttons_with_saved_formats(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='export-links',
             enabled=True,
         )
-        github_client = MagicMock()
+        github_client = mock_dashboard_client(get_client)
         github_client.get_all_user_prs.return_value = [PullRequestInfo(
             number=123,
             title='Copy me',
@@ -898,10 +887,6 @@ class ReferencePluginIntegrationTests(TestCase):
             additions=1,
             deletions=1,
         )]
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
         settings_url = reverse(
             'dashboard:plugin_route',
             kwargs={'plugin_id': 'export-links', 'route': 'settings'},
@@ -1299,19 +1284,14 @@ class ReferencePluginIntegrationTests(TestCase):
             },
         )
 
-    @patch('dashboard.views.GitHubClient')
-    def test_saved_views_are_plugin_owned(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_saved_views_are_plugin_owned(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='saved-views',
             enabled=True,
         )
-        github_client = MagicMock()
-        github_client.get_all_user_prs.return_value = []
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
+        mock_dashboard_client(get_client)
         url = reverse(
             'dashboard:plugin_route',
             kwargs={'plugin_id': 'saved-views', 'route': 'categories'},
@@ -1341,19 +1321,14 @@ class ReferencePluginIntegrationTests(TestCase):
         self.assertContains(list_response, 'saved-views')
         self.assertContains(list_response, 'Needs attention')
 
-    @patch('dashboard.views.GitHubClient')
-    def test_saved_views_accept_author_pill(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_saved_views_accept_author_pill(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='saved-views',
             enabled=True,
         )
-        github_client = MagicMock()
-        github_client.get_all_user_prs.return_value = []
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
+        mock_dashboard_client(get_client)
         url = reverse(
             'dashboard:plugin_route',
             kwargs={'plugin_id': 'saved-views', 'route': 'categories'},
@@ -1512,19 +1487,14 @@ class ReferencePluginIntegrationTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([category['name'] for category in categories], ['Second', 'First'])
 
-    @patch('dashboard.views.GitHubClient')
-    def test_filter_plugin_does_not_fetch_by_author(self, mock_github_client):
+    @patch('dashboard.views.get_client')
+    def test_filter_plugin_does_not_fetch_by_author(self, get_client):
         PluginConfiguration.objects.create(
             user=self.user,
             plugin_id='pull-request-filters',
             enabled=True,
         )
-        github_client = MagicMock()
-        github_client.get_all_user_prs.return_value = []
-        github_client.get_username.return_value = 'testuser'
-        github_client.errors = []
-        github_client.warnings = []
-        mock_github_client.return_value = github_client
+        github_client = mock_dashboard_client(get_client)
 
         self.client.get(reverse('dashboard:pr_list'), {'author': 'octocat'}, HTTP_HX_REQUEST='true')
 

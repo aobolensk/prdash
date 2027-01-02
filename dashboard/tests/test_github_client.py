@@ -9,19 +9,19 @@ from django.core.cache import cache
 from django.test import TestCase
 from django.utils import timezone
 
+from dashboard.client import CIStatus, LinkedIssue, PullRequestInfo, ReviewStatus
 from dashboard.github_client import (
-    CIStatus,
     GRAPHQL_INT_MAX,
     GRAPHQL_PR_BATCH_SIZE,
     MENTIONED_ISSUE_LIMIT,
     GitHubClient,
-    LinkedIssue,
-    PullRequestInfo,
-    ReviewStatus,
     _is_hidden_check,
     _is_unresolved_reference,
+    resolve_github_token,
 )
-from dashboard.github_transport import GRAPHQL_RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, GitHubError, summarize_response
+from dashboard.github_transport import (
+    GRAPHQL_RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, GitHubError, GitHubTransport, summarize_response,
+)
 from dashboard.models import PersonalAccessToken
 
 
@@ -243,8 +243,7 @@ class GitHubClientTokenTests(TestCase):
         """Verify PAT takes priority over OAuth."""
         PersonalAccessToken.objects.create(user=self.user, token='pat_token')
 
-        client = GitHubClient(self.user)
-        token = client._get_token()
+        token = resolve_github_token(self.user)
 
         self.assertEqual(token, 'pat_token')
 
@@ -308,8 +307,7 @@ class GitHubClientTokenTests(TestCase):
         mock_token.token = 'oauth_token'
         mock_social_token.objects.filter.return_value.first.return_value = mock_token
 
-        client = GitHubClient(self.user)
-        token = client._get_token()
+        token = resolve_github_token(self.user)
 
         self.assertEqual(token, 'oauth_token')
 
@@ -317,8 +315,7 @@ class GitHubClientTokenTests(TestCase):
     def test_get_token_returns_none_without_oauth_token(self, mock_social_token):
         mock_social_token.objects.filter.return_value.first.return_value = None
 
-        client = GitHubClient(self.user)
-        token = client._get_token()
+        token = resolve_github_token(self.user)
 
         self.assertIsNone(token)
 
@@ -329,7 +326,7 @@ class GitHubClientErrorHandlingTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username='testuser', password='testpass')
         self.client = GitHubClient(self.user)
-        self.client._get_token = MagicMock(return_value='token')
+        self.client._api = GitHubTransport('token')
         self.addCleanup(cache.clear)
 
     @patch('requests.Session.get')
@@ -723,7 +720,7 @@ class GitHubClientReviewPaginationTests(TestCase):
     @patch.object(GitHubClient, '_post_graphql')
     def test_overflow_pages_are_batched_across_prs(self, mock_post_graphql):
         client = GitHubClient(user=None)
-        client._get_token = MagicMock(return_value='token')
+        client._api = GitHubTransport('token')
         pr_nodes = [
             {
                 'number': 41,
@@ -810,7 +807,7 @@ class GitHubClientReviewPaginationTests(TestCase):
     @patch.object(GitHubClient, '_post_graphql')
     def test_review_stats_include_reviews_after_first_page(self, mock_post_graphql):
         client = GitHubClient(user=None)
-        client._get_token = MagicMock(return_value='token')
+        client._api = GitHubTransport('token')
 
         def response_for_query(query, **kwargs):
             if 'reviewed-by:testuser' in query:
@@ -871,7 +868,7 @@ class GitHubClientReviewPaginationTests(TestCase):
 class GitHubClientStatsTests(TestCase):
     def setUp(self):
         self.github = GitHubClient(user=None)
-        self.github._get_token = MagicMock(return_value='token')
+        self.github._api = GitHubTransport('token')
         self.github.get_username = MagicMock(return_value='dev')
         self.repos = [('org', 'lib'), ('org', 'app')]
         self.cutoff = (timezone.now() - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1038,8 +1035,12 @@ class GitHubClientStatsTests(TestCase):
 class GitHubClientReviewStateFilterTests(TestCase):
     """Tests for filtering PRs by a user's review state."""
 
-    def _client(self):
-        return GitHubClient(user=None)
+    def _review_requests(self, prs, **options):
+        client = GitHubClient(user=None)
+        client.get_username = MagicMock(return_value='reviewer')
+        client._search_prs_consolidated = MagicMock(return_value={('owner', 'repo'): [pr.number for pr in prs]})
+        client._fetch_multi_repo_prs = MagicMock(return_value=prs)
+        return client.get_all_review_requests([('owner', 'repo')], **options)
 
     def _pr(self, number, review_states):
         now = timezone.now()
@@ -1069,7 +1070,7 @@ class GitHubClientReviewStateFilterTests(TestCase):
             self._pr(2, {'reviewer': 'CHANGES_REQUESTED'}),
         ]
 
-        result = self._client().filter_prs_approved_by_user(prs, 'reviewer')
+        result = self._review_requests(prs, approved_by_me=True)
 
         self.assertEqual([pr.number for pr in result], [1])
         mock_post_graphql.assert_not_called()
@@ -1084,9 +1085,9 @@ class GitHubClientReviewStateFilterTests(TestCase):
             self._pr(4, {'someone_else': 'APPROVED'}),
         ]
 
-        result = self._client().filter_prs_reviewed_not_approved_by_user(prs, 'reviewer')
+        result = self._review_requests(prs, reviewed_by_me=True)
 
-        self.assertEqual([pr.number for pr in result], [2, 3])
+        self.assertEqual([pr.number for pr in result], [3, 2])
         mock_post_graphql.assert_not_called()
 
 
@@ -1131,7 +1132,7 @@ class GitHubClientConsolidatedSearchTests(TestCase):
     def setUp(self):
         self.client = GitHubClient(user=None)
         self.repos = [('org', 'repo1'), ('org', 'repo2'), ('org', 'repo3')]
-        self.client._get_token = MagicMock(return_value='token')
+        self.client._api = GitHubTransport('token')
         self.client.get_username = MagicMock(return_value='testuser')
 
     @staticmethod
@@ -1139,6 +1140,21 @@ class GitHubClientConsolidatedSearchTests(TestCase):
         response = MagicMock(status_code=200)
         response.json.return_value = {'items': []}
         return response
+
+    @patch.object(GitHubClient, '_search_prs_consolidated')
+    @patch.object(GitHubClient, '_fetch_multi_repo_prs')
+    def test_authored_prs_sort_by_update_or_merge_time(self, fetch, search):
+        now = timezone.now()
+        earlier = now - timedelta(days=1)
+        first = MagicMock(number=1, updated_at=now, merged_at=earlier)
+        second = MagicMock(number=2, updated_at=earlier, merged_at=now)
+        fetch.side_effect = [[second, first], [first, second]]
+
+        self.assertEqual(self.client.get_all_user_prs(self.repos), [first, second])
+        self.assertEqual(self.client.get_all_merged_prs(self.repos, author='alice'), [second, first])
+        self.assertEqual([call.args[0] for call in search.call_args_list], [
+            'is:pr is:open author:testuser', 'is:pr is:merged author:alice',
+        ])
 
     @patch('requests.Session.get')
     def test_get_all_merged_prs_issues_one_search_call(self, mock_get):
@@ -1308,7 +1324,7 @@ class GitHubClientBatchFetchConcurrencyTests(TestCase):
 
     def setUp(self):
         self.client = GitHubClient(user=None)
-        self.client._get_token = MagicMock(return_value='token')
+        self.client._api = GitHubTransport('token')
 
     def test_fetch_prs_multi_repo_graphql_runs_batches_concurrently(self):
         pr_data = {('org', 'repo1'): list(range(GRAPHQL_PR_BATCH_SIZE * 3))}  # 3 batches
@@ -1338,7 +1354,7 @@ class GitHubClientBatchFetchConcurrencyTests(TestCase):
         self.client._search_prs_consolidated = MagicMock(return_value={('org', 'repo1'): pr_numbers})
         with patch.object(self.client, '_fetch_pr_batch_multi_repo', side_effect=slow_fetch) as fetch:
             start = time.monotonic()
-            self.client.get_user_prs_for_repo('org', 'repo1', author='alice')
+            self.client.get_all_user_prs([('org', 'repo1')], author='alice')
             elapsed = time.monotonic() - start
 
         self.assertEqual(fetch.call_count, 3)
@@ -1356,7 +1372,7 @@ class GitHubClientOpenPrsTests(TestCase):
 
     def _client(self):
         client = GitHubClient(user=None)
-        client._get_token = MagicMock(return_value='token')
+        client._api = GitHubTransport('token')
         return client
 
     def test_get_all_open_prs_searches_each_repo_with_qualifiers(self):
@@ -1728,7 +1744,7 @@ class GitHubClientMentionedIssueTests(TestCase):
 
     def test_resolution_keeps_issues_as_mentions_and_pull_requests_as_dependencies(self):
         client = GitHubClient(user=None)
-        client._get_token = MagicMock(return_value='token')
+        client._api = GitHubTransport('token')
         pr = self._pr('Depends on #2 and #3. Related: #4, #5')
         response = {'data': {
             'd0': {'issueOrPullRequest': {'__typename': 'PullRequest', 'state': 'OPEN', 'mergedAt': None}},
@@ -1753,7 +1769,7 @@ class GitHubClientMentionedIssueTests(TestCase):
 
     def test_failed_resolution_drops_mentions_but_keeps_dependencies(self):
         client = GitHubClient(user=None)
-        client._get_token = MagicMock(return_value='token')
+        client._api = GitHubTransport('token')
         pr = self._pr('Depends on #2. See #3')
 
         with patch.object(client, '_post_graphql', return_value=None):

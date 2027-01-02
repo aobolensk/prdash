@@ -103,7 +103,7 @@ def list_render_hash(request, context, items, **extra):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def render_list_partial(request, context, client):
+def render_list_partial(request, context):
     repo = context['current_repo']
     triggers = {
         'tabChanged': context['current_tab'],
@@ -121,7 +121,10 @@ def render_list_partial(request, context, client):
         triggers['prCounts'] = context['pr_counts']
     if not context.get('stale_data') and not context.get('pr_fetch'):
         triggers['refreshedAt'] = timezone.now().isoformat()
-    triggers.update(client.get_notification_triggers())
+    if context['errors']:
+        triggers['showErrors'] = context['errors']
+    if context['warnings']:
+        triggers['showWarnings'] = context['warnings']
 
     # Navigation always needs a body, even if a different tab rendered the same items.
     poll = request.headers.get('HX-Trigger') == 'auto-refresh-container'

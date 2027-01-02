@@ -46,7 +46,7 @@ class PullRequestSuggestionTests(TestCase):
     def test_suggestions_require_login(self):
         self.assertEqual(Client().get(self.url).status_code, 302)
 
-    @patch('dashboard.views.GitHubClient')
+    @patch('dashboard.views.get_client')
     def test_suggestions_can_be_disabled_in_preferences(self, github):
         github.return_value.get_username.return_value = 'alice'
         dashboard_url = reverse('dashboard:pr_list')
@@ -72,7 +72,7 @@ class PullRequestSuggestionTests(TestCase):
         self.assertContains(self.client.get(dashboard_url), panel)
 
     @patch('dashboard.github_client.GitHubClient.get_username', return_value='alice')
-    @patch('dashboard.github_client.GitHubClient._get_token', return_value='token')
+    @patch('dashboard.github_client.resolve_github_token', return_value='token')
     @patch('requests.Session.post')
     @patch('requests.Session.get')
     def test_saml_blocked_parent_does_not_hide_accessible_forks(self, get, post, token, username):
@@ -107,7 +107,7 @@ class PullRequestSuggestionTests(TestCase):
         warning.assert_not_called()
 
     @patch('dashboard.github_client.GitHubClient.get_username', return_value='alice')
-    @patch('dashboard.github_client.GitHubClient._get_token', return_value='token')
+    @patch('dashboard.github_client.resolve_github_token', return_value='token')
     @patch('dashboard.github_client.GitHubClient._post_graphql')
     @patch('requests.Session.get')
     def test_polls_enabled_repositories_and_their_forks(self, get, graphql, token, username):
@@ -163,7 +163,7 @@ class PullRequestSuggestionTests(TestCase):
         self.assertEqual([item['branch'] for item in response.context['suggestions']], ['direct'])
 
     @patch('dashboard.github_client.GitHubClient.get_username', return_value='alice')
-    @patch('dashboard.github_client.GitHubClient._get_token', return_value='token')
+    @patch('dashboard.github_client.resolve_github_token', return_value='token')
     @patch('dashboard.github_client.GitHubClient._post_graphql', return_value=forks_page([]))
     @patch('requests.Session.get')
     def test_revalidates_activity_and_ignores_ineligible_branches(self, get, graphql, token, username):
